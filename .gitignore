@@ -1,0 +1,64 @@
+# Python / packaging artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.egg
+.eggs/
+.Python
+.venv/
+venv/
+env/
+dist/
+build/
+wheels/
+pip-wheel-metadata/
+.installed.cfg
+
+# Test, lint, typecheck & coverage caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.tox/
+.nox/
+
+# Frontend build outputs (generated before packaging)
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/*.tsbuildinfo
+src/wald/server/static/
+
+# Runtime databases, WAL files & local environment/logs
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
+*.wal.jsonl
+*.wal.jsonl.cursor
+*.wal.jsonl.meta.json
+.wald/
+.env
+.env.*
+*.log
+
+# Personal notes, raw assets & local editor/agent state
+DESIDERATA.md
+TODO.md
+assets/
+.claude/
+.codex/
+.agents/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

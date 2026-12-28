@@ -1,0 +1,185 @@
+"""Authenticated write-only listener."""
+
+import hmac
+import zlib
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, Field, FiniteFloat, ValidationError
+from starlette.concurrency import run_in_threadpool
+
+from wald.types import DEFAULT_DEV_TTL_DAYS, DEFAULT_LEASE_SECONDS, RunKind
+
+from .db import Database
+
+MAX_COMPRESSED_BYTES = 16 * 1024 * 1024
+MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+
+
+class ExperimentRequest(BaseModel):
+    raw_yaml: str
+    provenance: dict = Field(default_factory=dict)
+
+
+class DevStart(BaseModel):
+    project: str | None = None
+    name: str | None = None
+    command: list[str] | None = None
+    config: dict | None = None
+    ttl_days: FiniteFloat = Field(default=DEFAULT_DEV_TTL_DAYS, ge=0)
+    provenance: dict = Field(default_factory=dict)
+
+
+class LeaseRequest(BaseModel):
+    experiment_id: str
+    worker_id: str = Field(min_length=1)
+    trial_index: int | None = Field(default=None, ge=0)
+    lease_seconds: int = Field(default=DEFAULT_LEASE_SECONDS, gt=0)
+    provenance: dict = Field(default_factory=dict)
+
+
+class Heartbeat(BaseModel):
+    attempt_id: str
+    worker_id: str = Field(min_length=1)
+    lease_seconds: int = Field(default=DEFAULT_LEASE_SECONDS, gt=0)
+
+
+class Completion(BaseModel):
+    attempt_id: str
+    status: Literal["completed", "failed", "oom", "preempted"]
+    exit_code: int | None = None
+    stderr_tail: str | None = None
+    objective_value: FiniteFloat | None = None
+
+
+class Event(BaseModel):
+    wal_offset: int | None = Field(default=None, ge=0)
+
+
+class Metrics(Event):
+    type: Literal["metrics"]
+    step: FiniteFloat
+    wall_time: FiniteFloat
+    values: dict[str, FiniteFloat]
+
+
+class Summary(Event):
+    type: Literal["summary"]
+    values: dict[str, Any]
+
+
+class Status(Event):
+    type: Literal["status"]
+    status: Literal["running", "completed", "failed", "oom", "preempted"]
+    exit_code: int | None = None
+    stderr_tail: str | None = None
+    wall_time: FiniteFloat | None = None
+
+
+class Provenance(Event):
+    type: Literal["provenance"]
+    data: dict
+
+
+class Batch(BaseModel):
+    run_id: str
+    run_kind: RunKind
+    stream_id: str | None = None
+    events: list[Annotated[Metrics | Summary | Status | Provenance, Field(discriminator="type")]]
+
+
+def _gunzip(body):
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    output = bytearray()
+    start = 0
+    try:
+        while start < len(body):
+            # Keep the final gzip trailer with its data even at the output limit.
+            end = start + 8192
+            if len(body) - end <= 8:
+                end = len(body)
+            if decoder.eof:  # Concatenated members share one output budget.
+                decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            remaining = MAX_DECOMPRESSED_BYTES - len(output)
+            if remaining <= 0:  # max_length=0 disables zlib's limit.
+                raise HTTPException(413, "Decompressed payload too large")
+            output.extend(decoder.decompress(memoryview(body)[start:end], max_length=remaining))
+            if decoder.unconsumed_tail:
+                raise HTTPException(413, "Decompressed payload too large")
+            start = end - len(decoder.unused_data)
+    except zlib.error as exc:
+        raise HTTPException(400, "Invalid gzip body") from exc
+    if not decoder.eof:
+        raise HTTPException(400, "Invalid gzip body")
+    return output
+
+
+def _ingest(db, body, encoding):
+    if encoding == "gzip":
+        body = _gunzip(body)
+    elif encoding not in ("", "identity"):
+        raise HTTPException(415, "Unsupported content encoding")
+    try:
+        batch = Batch.model_validate_json(body)
+    except ValidationError as exc:
+        raise HTTPException(422, exc.errors(include_input=False, include_context=False)) from exc
+    return db.ingest_batch(**batch.model_dump())
+
+
+def ingest_router(db: Database, api_key: str):
+    if not api_key or not api_key.strip():
+        raise ValueError("A non-empty ingest API key is required")
+    expected = f"Bearer {api_key}".encode()
+
+    class AuthenticatedRoute(APIRoute):
+        def get_route_handler(self):
+            handler = super().get_route_handler()
+
+            async def authenticated(request: Request):
+                headers = request.headers.getlist("authorization")
+                if len(headers) != 1 or not hmac.compare_digest(headers[0].encode(), expected):
+                    raise HTTPException(
+                        401, "Invalid bearer token", headers={"WWW-Authenticate": "Bearer"}
+                    )
+                return await handler(request)
+
+            return authenticated
+
+    router = APIRouter(prefix="/api/v1", route_class=AuthenticatedRoute)
+
+    @router.get("/ingest/health")
+    def health():
+        return {"ok": True, "role": "ingest"}
+
+    @router.post("/ingest/batch")
+    async def batch(request: Request):
+        encoding = request.headers.get("content-encoding", "").lower()
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > MAX_COMPRESSED_BYTES:
+                raise HTTPException(413, "Payload too large")
+            body.extend(chunk)
+        return await run_in_threadpool(_ingest, db, body, encoding)
+
+    @router.post("/ingest/dev/start")
+    def start(body: DevStart):
+        return db.start_dev_run(**body.model_dump())
+
+    @router.post("/agent/experiments")
+    def create(body: ExperimentRequest):
+        return db.create_experiment(**body.model_dump())
+
+    @router.post("/agent/lease")
+    def lease(body: LeaseRequest):
+        return db.lease(**body.model_dump())
+
+    @router.post("/agent/heartbeat")
+    def heartbeat(body: Heartbeat):
+        return db.heartbeat(**body.model_dump())
+
+    @router.post("/agent/complete")
+    def complete(body: Completion):
+        return db.complete(**body.model_dump())
+
+    return router
