@@ -35,7 +35,7 @@ from wald.types import (
     SweepSpec,
 )
 
-__version__ = _version("wald")
+__version__ = _version("wald-ml")
 
 __all__ = [
     "__version__",

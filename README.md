@@ -12,13 +12,13 @@ Wald requires Python 3.11+ on a POSIX system. Choose an install target in an act
 
 ```bash
 # Client SDK and CLI (only PyYAML required)
-uv pip install wald
+uv pip install wald-ml
 
 # Client with NVIDIA GPU and psutil profiling
-uv pip install "wald[gpu]"
+uv pip install "wald-ml[gpu]"
 
 # Server with the prebuilt dashboard (no Node.js required)
-uv pip install "wald[server]"
+uv pip install "wald-ml[server]"
 ```
 
 For a local checkout, use `uv pip install -e .` for the client. To develop the server and dashboard, run these commands from the repository root with Node.js 24 installed.

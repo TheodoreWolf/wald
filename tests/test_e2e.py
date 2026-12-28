@@ -586,7 +586,7 @@ def test_wheel_contains_prebuilt_static_dashboard(tmp_path: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    wheels = list(out_dir.glob("wald-*.whl"))
+    wheels = list(out_dir.glob("wald_ml-*.whl"))
     assert len(wheels) == 1
     with zipfile.ZipFile(wheels[0]) as zf:
         names = set(zf.namelist())
