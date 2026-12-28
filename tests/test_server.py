@@ -107,7 +107,11 @@ def test_downsample_ema_and_bands():
     with pytest.raises(ValueError):
         apply_ema([1], 1)
     curves = [([1, 2, 3], [1, 2, 3]), ([1, 3], [3, 5])]
-    assert aggregate_seed_series(curves) == ([1, 2, 3], [2, 3, 4], [1, 2, 3], [3, 4, 5], 2)
+    xs_m, ys_m, lo_m, hi_m, n_m = aggregate_seed_series(curves)
+    s2 = 2**0.5
+    assert xs_m == [1, 2, 3] and ys_m == [2, 3, 4] and n_m == 2
+    assert lo_m == pytest.approx([2 - s2, 3 - s2, 4 - s2])
+    assert hi_m == pytest.approx([2 + s2, 3 + s2, 4 + s2])
     assert aggregate_seed_series(curves, "median_iqr") == (
         [1, 2, 3],
         [2, 3, 4],
@@ -218,10 +222,14 @@ def test_retry_stale_lease_late_wal_and_agent_completion(clients, db):
     assert info["attempts"][1]["provenance"] == {"host": "node"}
     assert info["best_metric"] == 3 and info["progress"]["completed"] == 2
     curve = ui.get(path + "/metrics?aggregate=mean_std").json()["series"]["loss"][0]
-    assert curve["y"] == [4] and curve["y_low"] == [3] and curve["n_seeds"] == 2
+    assert curve["y"] == [4] and curve["y_low"] == pytest.approx([4 - 2**0.5]) and curve["n_seeds"] == 2
+    assert curve["n_at_x"] == [2]
     assert len(ui.get(path + "/metrics?include_failed=true").json()["series"]["loss"]) == 3
     results = ui.get(path + "/results").json()["rows"][0]
-    assert results["metrics"]["loss"] == {"mean": 4, "std": 1, "n": 2}
+    assert results["metrics"]["loss"]["mean"] == pytest.approx(4.0)
+    assert results["metrics"]["loss"]["std"] == pytest.approx(2**0.5)
+    assert results["metrics"]["loss"]["n"] == 2
+    assert results["metrics"]["loss"]["ci_low"] is not None and results["metrics"]["loss"]["ci_high"] is not None
     assert len(results["trials"][0]["attempts"]) == 2
     assert [r["value"] for r in ui.get(path + "/export").json()["rows"]] == [3, 5]
     with db.transaction() as conn:
@@ -451,7 +459,7 @@ def test_full_resolution_seed_aggregation(db):
         )
     curve = db.metrics(experiment_id=eid, aggregate="mean_std", max_points=10)["series"]["loss"][0]
     assert max(curve["y"]) == 50
-    assert max(curve["y_high"]) == 100
+    assert max(curve["y_high"]) == pytest.approx(50 + 50 * 2**0.5)
     assert len(curve["x"]) <= 10
     db.ingest_batch("attempt", run, [metric(2000, loss=1)])
     curve = db.metrics(experiment_id=eid, aggregate="median_iqr", max_points=10)["series"]["loss"][
@@ -662,12 +670,12 @@ def test_wall_time_aligns_sequential_seeds(db, uneven):
         return db.metrics(experiment_id=eid, x_axis="wall_time", aggregate=mode)["series"]["loss"]
 
     assert [curve["x"] for curve in curves("none")] == [[0, 2], steps]
-    for mode, spread in [("mean_std", 1), ("median_iqr", 0.5)]:
+    for mode, spread in [("mean_std", 2**0.5), ("median_iqr", 0.5)]:
         (curve,) = curves(mode)
         assert curve["n_seeds"] == 2 and curve["x"] == steps
-        assert curve["y"] == [x + 1 for x in steps]
-        assert curve["y_low"] == [x + 1 - spread for x in steps]
-        assert curve["y_high"] == [x + 1 + spread for x in steps]
+        assert curve["y"] == pytest.approx([x + 1 for x in steps])
+        assert curve["y_low"] == pytest.approx([x + 1 - spread for x in steps])
+        assert curve["y_high"] == pytest.approx([x + 1 + spread for x in steps])
 
 
 def test_dev_wall_time_uses_run_start_before_first_metric(db):
@@ -694,7 +702,7 @@ def test_dev_activity_migration_and_stale_events(tmp_path):
     assert failed["status"] == "failed" and failed["finished_at"]
     assert failed["stderr_tail"] == "Marked lost: no telemetry received before stale timeout"
     assert db.list_dev_runs(status="failed") == [
-        {k: v for k, v in failed.items() if k != "metric_keys"}
+        {k: v for k, v in failed.items() if k not in ("metric_keys", "eval_stats")}
     ]
     scope = dict(project="p", dev_run_id=lost)
     assert [c.args for c in broker.publish.call_args_list] == [
@@ -1272,3 +1280,142 @@ def test_cluster_monitor_https_ping_polling_and_sse(tmp_path):
         db.close()
         server.shutdown()
         server.server_close()
+
+
+def test_results_ci_significance_tail_mean_delta_curves_and_eval_samples(clients, db):
+    ingest, ui = clients
+
+    # 1. OAT experiment: baseline auto-selected as reference, Holm default, tail_mean + Delta(t)
+    oat_spec = """project: stats-test
+experiment: oat-ci
+entrypoint: pkg.train:main
+metric: { name: eval/return, goal: maximize }
+kwargs: { lr: 0.001 }
+seeds: [0, 1, 2, 3]
+sweep:
+  method: oat
+  factors:
+    lr: [0.003, 0.0001]
+"""
+    eid = post(ui, "/experiments", raw_yaml=oat_spec)["experiment_id"]
+    exp = ui.get(f"{API}/experiments/{eid}").json()
+    arm_by_lr = {a["resolved_kwargs"]["lr"]: a["id"] for a in exp["arms"]}
+    base_id = arm_by_lr[0.001]
+    good_id = arm_by_lr[0.003]
+    bad_id = arm_by_lr[0.0001]
+
+    while True:
+        lease = post(ingest, "/agent/lease", experiment_id=eid, worker_id="w")
+        if not lease["leased"]:
+            break
+        lr = lease["kwargs"]["lr"]
+        seed = lease["seed"]
+        aid = lease["attempt_id"]
+        offset = 0.0 if lr == 0.001 else (5.0 if lr == 0.003 else -4.0)
+        # Noisy final step vs clean tail mean (steps 0..9)
+        events = []
+        for s in range(10):
+            base_val = 10.0 + seed * 3.0 + offset + (0.05 if s < 9 else 0.0)
+            events.append(metric(s, **{"eval/return": base_val}))
+        # Also log per-episode eval rollouts (10 episodes per seed)
+        ep_scores = [10.0 + seed * 3.0 + offset + (j - 4.5) * 0.1 for j in range(10)]
+        events.append(
+            {
+                "type": "eval_samples",
+                "key": "eval/return",
+                "step": 9,
+                "wall_time": 100.0,
+                "n": 10,
+                "mean": sum(ep_scores) / 10,
+                "std": 0.302765,
+                "is_binary": False,
+                "k": None,
+                "paired_items": True,
+                "scores": ep_scores,
+            }
+        )
+        post(ingest, "/ingest/batch", run_kind="attempt", run_id=aid, events=events)
+        post(ingest, "/agent/complete", attempt_id=aid, status="completed", objective_value=events[-2]["values"]["eval/return"])
+
+    res = ui.get(f"{API}/experiments/{eid}/results").json()
+    assert res["reference_arm_id"] == base_id
+    assert res["has_eval_samples"] is True
+    assert res["params"]["correction"] == "holm"
+    by_arm = {r["arm_id"]: r for r in res["rows"]}
+    assert by_arm[good_id]["comparisons"]["eval/return"]["verdict"] == "better"
+    assert by_arm[bad_id]["comparisons"]["eval/return"]["verdict"] == "worse"
+    assert by_arm[good_id]["metrics"]["eval/return"]["iqm"] is not None
+    assert by_arm[good_id]["metrics"]["eval/return"]["eval"]["seed_variance_share"] > 0.9
+    assert res["headline"]["better"] == 1 and res["headline"]["worse"] == 1
+
+    # Tail 10% reduction and CSV export
+    res_tail = ui.get(f"{API}/experiments/{eid}/results?reduction=tail_mean&correction=bh").json()
+    assert res_tail["params"]["reduction"] == "tail_mean"
+    assert res_tail["params"]["correction"] == "bh"
+    csv_resp = ui.get(f"{API}/experiments/{eid}/results.csv")
+    assert csv_resp.status_code == 200
+    assert "eval/return_ci_low" in csv_resp.text and "eval/return_q_value" in csv_resp.text
+
+    # Curve mean_ci, iqm_ci, and Delta(t) vs baseline
+    ci_curves = ui.get(f"{API}/experiments/{eid}/metrics?aggregate=mean_ci&ci_level=0.95").json()
+    assert len(ci_curves["series"]["eval/return"]) == 3
+    assert all(len(s["n_at_x"]) == len(s["x"]) for s in ci_curves["series"]["eval/return"])
+    iqm_curves = ui.get(f"{API}/experiments/{eid}/metrics?aggregate=iqm_ci").json()
+    assert len(iqm_curves["series"]["eval/return"]) == 3
+    delta_curves = ui.get(
+        f"{API}/experiments/{eid}/metrics?aggregate=mean_ci&reference_arm_id={base_id}"
+    ).json()
+    assert delta_curves["reference_arm_id"] == base_id
+    assert len(delta_curves["series"]["eval/return"]) == 2
+    by_delta_arm = {s["arm_id"]: s for s in delta_curves["series"]["eval/return"]}
+    assert by_delta_arm[good_id]["paired"] is True
+    assert by_delta_arm[good_id]["y"][-1] == pytest.approx(5.0)
+    assert by_delta_arm[bad_id]["y"][-1] == pytest.approx(-4.0)
+
+    # 2. Random sweep (no is_baseline) defaults to reference_arm_id=None until explicitly chosen
+    rand_spec = """project: stats-test
+experiment: rand-no-ref
+entrypoint: pkg.train:main
+metric: { name: eval/return, goal: maximize }
+seeds: [0, 1]
+sweep:
+  method: random
+  n_samples: 2
+  space:
+    lr: { dist: log, low: 1e-4, high: 1e-2 }
+"""
+    rid = post(ui, "/experiments", raw_yaml=rand_spec)["experiment_id"]
+    rand_res = ui.get(f"{API}/experiments/{rid}/results").json()
+    assert rand_res["reference_arm_id"] is None
+    first_arm = rand_res["rows"][0]["arm_id"]
+    rand_with_ref = ui.get(f"{API}/experiments/{rid}/results?reference={first_arm}").json()
+    assert rand_with_ref["reference_arm_id"] == first_arm
+
+    # 3. Dev run eval_samples returns Wilson CI and cleans up on delete
+    dev_id = post(ingest, "/ingest/dev/start", project="stats-test", name="eval-dev")["dev_run_id"]
+    post(
+        ingest,
+        "/ingest/batch",
+        run_kind="dev",
+        run_id=dev_id,
+        events=[
+            {
+                "type": "eval_samples",
+                "key": "eval/gsm8k",
+                "step": 0,
+                "wall_time": 100.0,
+                "n": 100,
+                "mean": 0.75,
+                "std": 0.435194,
+                "is_binary": True,
+                "k": 75,
+                "paired_items": False,
+            }
+        ],
+    )
+    dev_detail = ui.get(f"{API}/dev/{dev_id}").json()
+    assert dev_detail["eval_stats"]["eval/gsm8k"]["method"] == "wilson"
+    assert dev_detail["eval_stats"]["eval/gsm8k"]["n_items"] == 100
+    assert ui.delete(f"{API}/dev/{dev_id}").json() == {"deleted": 1}
+    with db.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM eval_samples WHERE run_id=?", (dev_id,)).fetchone()[0] == 0

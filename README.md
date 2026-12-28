@@ -86,6 +86,12 @@ def main(env: str, hidden_dim: int, lr: float, clip_eps: float, seed: int = 0) -
         with wald.section("step", step=step):  # first step tracked as prof/jit_compile_ms
             ...
         wald.log({"train/loss": loss, "eval/return": ret}, step=step)
+
+    # Optional: log per-episode RL rollouts or per-item LLM benchmark scores for eval CIs
+    wald.log_eval("eval/return", episode_returns, step=100)
+    # Or item-paired benchmark evals / summary counts:
+    # wald.log_eval("eval/gsm8k", scores, item_ids=problem_ids, step=100)
+    # wald.log_eval("eval/gsm8k", k=950, n=1319, step=100)
     return ret
 ```
 

@@ -1,5 +1,5 @@
 export type Axis = 'step' | 'wall_time'
-export type Aggregate = 'none' | 'mean_std' | 'median_iqr'
+export type Aggregate = 'none' | 'mean_ci' | 'iqm_ci' | 'mean_std' | 'median_iqr'
 export interface Query {
   group: 'experiment' | 'system' | 'all'
   keys?: string
@@ -10,6 +10,9 @@ export interface Query {
 export interface ExperimentQuery extends Query {
   aggregate: Aggregate
   include_failed: boolean
+  ci_level?: number
+  reference_arm_id?: string
+  paired?: boolean
 }
 export interface Series {
   id: string
@@ -20,6 +23,8 @@ export interface Series {
   is_baseline: boolean
   oat_factor: string | null
   n_seeds: number
+  n_at_x?: number[]
+  paired?: boolean
   x: number[]
   y: (number | null)[]
   y_low: (number | null)[] | null
@@ -33,6 +38,8 @@ interface Metrics {
 export interface ExperimentMetrics extends Metrics {
   experiment_id: string
   aggregate: Aggregate
+  ci_level?: number
+  reference_arm_id?: string | null
 }
 export interface DevMetrics extends Metrics {
   dev_run_id: string

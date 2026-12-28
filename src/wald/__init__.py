@@ -10,6 +10,7 @@ from wald.client import (
     flush,
     flush_and_close,
     log,
+    log_eval,
     log_summary,
     section,
 )
@@ -61,6 +62,7 @@ __all__ = [
     "generate_arms",
     "load_experiment_yaml",
     "log",
+    "log_eval",
     "log_summary",
     "parse_experiment_yaml",
     "section",

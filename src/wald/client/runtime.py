@@ -13,7 +13,7 @@ import threading
 import time
 import traceback
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from http.client import HTTPException
 from numbers import Integral, Real
@@ -24,7 +24,7 @@ from urllib.parse import quote
 from wald.client.read import DEFAULT_SERVER_URL
 from wald.client.transport import BatchTransport, http_json
 from wald.client.wal import WALBusyError, WALLockUnsupportedError
-from wald.types import DEFAULT_DEV_TTL_DAYS, RunKind, RunStatus
+from wald.types import DEFAULT_DEV_TTL_DAYS, MAX_EVAL_SAMPLES, RunKind, RunStatus
 
 
 def _unbox(value: Any) -> Any:
@@ -159,6 +159,150 @@ class RunHandle:
             return
         cleaned = _clean_json(values, lambda key: self._warn_once("summary", key))
         self.transport.record({"type": "summary", "values": cleaned})
+
+    def log_eval(
+        self,
+        key: str,
+        scores: Sequence[int | float | bool] | None = None,
+        *,
+        item_ids: Sequence[str | int] | None = None,
+        paired_items: bool = False,
+        k: int | None = None,
+        n: int | None = None,
+        mean: float | None = None,
+        std: float | None = None,
+        step: int | None = None,
+        wall_time: float | None = None,
+        log_scalar: bool = True,
+    ) -> None:
+        """Log per-item/per-episode evaluation samples or summary counts for eval-level CIs."""
+        if not isinstance(key, str) or not key:
+            raise ValueError("Eval metric key must be a non-empty string")
+        modes = sum(x is not None for x in (scores, k, mean))
+        if modes != 1:
+            raise ValueError("Provide exactly one of 'scores', 'k' (with 'n'), or 'mean' (with 'n')")
+
+        cleaned_scores: list[int | float] | None = None
+        cleaned_ids: list[str] | None = None
+        is_binary = False
+        k_val: int | None = None
+
+        if scores is not None:
+            if n is not None or std is not None:
+                raise ValueError("Do not pass 'n' or 'std' when logging raw 'scores'")
+            raw_scores = scores.tolist() if hasattr(scores, "tolist") and callable(scores.tolist) else list(scores)
+            raw_ids: list[Any] | None = None
+            if item_ids is not None:
+                raw_ids = (
+                    item_ids.tolist()
+                    if hasattr(item_ids, "tolist") and callable(item_ids.tolist)
+                    else list(item_ids)
+                )
+                if len(raw_ids) != len(raw_scores):
+                    raise ValueError("Length of 'item_ids' must match length of 'scores'")
+            vals: list[float] = []
+            ids_out: list[str] = []
+            for idx, item in enumerate(raw_scores):
+                unboxed = _unbox(item)
+                if isinstance(unboxed, bool):
+                    num: float | None = 1.0 if unboxed else 0.0
+                else:
+                    parsed = _number(unboxed)
+                    num = float(parsed) if parsed is not None else None
+                if num is None:
+                    self._warn_once("eval_score", key)
+                    continue
+                vals.append(num)
+                if raw_ids is not None:
+                    ids_out.append(str(_unbox(raw_ids[idx])))
+            if not vals:
+                self._warn_once("eval_empty", key)
+                return
+            if len(vals) > MAX_EVAL_SAMPLES:
+                raise ValueError(f"Eval sample count {len(vals)} exceeds maximum {MAX_EVAL_SAMPLES}")
+            if raw_ids is not None:
+                if len(set(ids_out)) != len(ids_out):
+                    raise ValueError("'item_ids' must be unique within a single log_eval call")
+                cleaned_ids = ids_out
+                paired_items = True
+            n_val = len(vals)
+            mean_val = sum(vals) / n_val
+            if n_val >= 2:
+                ss = sum((v - mean_val) ** 2 for v in vals)
+                std_val: float | None = math.sqrt(ss / (n_val - 1))
+            else:
+                std_val = None
+            is_binary = all(v in (0.0, 1.0) for v in vals)
+            if is_binary:
+                k_val = int(sum(1 for v in vals if v == 1.0))
+                cleaned_scores = [1 if v == 1.0 else 0 for v in vals]
+            else:
+                cleaned_scores = vals
+        elif k is not None:
+            if item_ids is not None or paired_items or std is not None:
+                raise ValueError("Binomial summary mode accepts 'k' and 'n' only")
+            k_num = _number(_unbox(k), integer=True)
+            n_num = _number(_unbox(n), integer=True) if n is not None else None
+            if k_num is None or n_num is None or n_num < 1 or n_num > MAX_EVAL_SAMPLES or not (0 <= k_num <= n_num):
+                raise ValueError(f"Expected integers 0 <= k <= n <= {MAX_EVAL_SAMPLES} with n >= 1")
+            k_val = int(k_num)
+            n_val = int(n_num)
+            is_binary = True
+            mean_val = k_val / n_val
+            std_val = math.sqrt((k_val * (n_val - k_val)) / (n_val * (n_val - 1))) if n_val >= 2 else None
+        else:
+            if item_ids is not None or paired_items:
+                raise ValueError("Summary mode does not accept 'item_ids' or 'paired_items'")
+            mean_num = _number(_unbox(mean))
+            n_num = _number(_unbox(n), integer=True) if n is not None else None
+            std_num = _number(_unbox(std)) if std is not None else None
+            if mean_num is None or n_num is None or n_num < 1 or n_num > MAX_EVAL_SAMPLES:
+                raise ValueError(f"Expected finite 'mean' and integer 1 <= n <= {MAX_EVAL_SAMPLES}")
+            if std is not None and (std_num is None or std_num < 0):
+                raise ValueError("Expected finite non-negative 'std'")
+            n_val = int(n_num)
+            mean_val = float(mean_num)
+            std_val = float(std_num) if std_num is not None else None
+
+        index = _number(_unbox(step), integer=True) if step is not None else None
+        if step is not None and index is None:
+            self._warn_once("step", "step")
+        timestamp = _number(_unbox(wall_time)) if wall_time is not None else None
+        if wall_time is not None and timestamp is None:
+            self._warn_once("timestamp", "wall_time")
+        with self._lock:
+            if index is None:
+                index = self._next_step
+                self._next_step += 1
+            else:
+                self._next_step = max(self._next_step, index + 1)
+            wall = time.time() if timestamp is None else float(timestamp)
+            if log_scalar:
+                self.transport.record(
+                    {
+                        "type": "metrics",
+                        "step": index,
+                        "wall_time": wall,
+                        "values": {key: mean_val},
+                    }
+                )
+            event: dict[str, Any] = {
+                "type": "eval_samples",
+                "key": key,
+                "step": index,
+                "wall_time": wall,
+                "n": n_val,
+                "mean": mean_val,
+                "std": std_val,
+                "is_binary": is_binary,
+                "k": k_val,
+                "paired_items": bool(paired_items),
+            }
+            if cleaned_scores is not None:
+                event["scores"] = cleaned_scores
+            if cleaned_ids is not None:
+                event["item_ids"] = cleaned_ids
+            self.transport.record(event)
 
     @contextmanager
     def section(
@@ -383,6 +527,35 @@ def log(
 
 def log_summary(values: dict[str, Any]) -> None:
     _current().log_summary(values)
+
+
+def log_eval(
+    key: str,
+    scores: Sequence[int | float | bool] | None = None,
+    *,
+    item_ids: Sequence[str | int] | None = None,
+    paired_items: bool = False,
+    k: int | None = None,
+    n: int | None = None,
+    mean: float | None = None,
+    std: float | None = None,
+    step: int | None = None,
+    wall_time: float | None = None,
+    log_scalar: bool = True,
+) -> None:
+    _current().log_eval(
+        key,
+        scores,
+        item_ids=item_ids,
+        paired_items=paired_items,
+        k=k,
+        n=n,
+        mean=mean,
+        std=std,
+        step=step,
+        wall_time=wall_time,
+        log_scalar=log_scalar,
+    )
 
 
 @contextmanager

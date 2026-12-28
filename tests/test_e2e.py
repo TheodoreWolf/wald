@@ -704,3 +704,70 @@ sweep:
 
         assert cli_main(["cluster", "remove", "cluster-a"]) == 0
         assert "removed=cluster-a" in capsys.readouterr().out
+
+
+def e2e_eval_train(lr: float, seed: int = 0) -> float:
+    """Entrypoint logging per-item binary evals + training curve."""
+    base_acc = 0.60 if lr < 5e-4 else 0.85
+    n_items = 40
+    n_correct = int(round(base_acc * n_items)) + (seed % 2)
+    scores = [1 if i < n_correct else 0 for i in range(n_items)]
+    item_ids = [f"q{i}" for i in range(n_items)]
+    for step in range(3):
+        wald.log({"train/loss": 1.0 / (step + 1)}, step=step)
+    wald.log_eval("eval/acc", scores, item_ids=item_ids, step=3)
+    return sum(scores) / n_items
+
+
+def test_e2e_log_eval_ci_compare_and_exports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yaml_path = tmp_path / "eval_exp.yaml"
+    yaml_path.write_text(
+        """
+project: ci-e2e
+experiment: llm-eval-ci
+entrypoint: tests.test_e2e:e2e_eval_train
+metric: { name: eval/acc, goal: maximize }
+kwargs:
+  lr: 1.0e-4
+seeds: [0, 1, 2]
+sweep:
+  method: oat
+  factors:
+    lr: [1.0e-3]
+""",
+        encoding="utf-8",
+    )
+    with live_split_server(tmp_path) as (ui_url, ingest_url, api_key, _db):
+        monkeypatch.setenv("WALD_SERVER_URL", ui_url)
+        monkeypatch.setenv("WALD_INGEST_URL", ingest_url)
+        monkeypatch.setenv("WALD_API_KEY", api_key)
+        monkeypatch.setenv("WALD_DIR", str(tmp_path / "wal"))
+
+        assert cli_main(["create", str(yaml_path)]) == 0
+        client = Client(ui_url)
+        exp_id = client.project("ci-e2e")["experiments"][0]["id"]
+        results = run_agent(
+            exp_id, ingest_url=ingest_url, api_key=api_key, sample_interval=0.2, wal_dir=tmp_path / "wal"
+        )
+        assert len(results) == 6 and all(r.status == "completed" for r in results)
+
+        exp = client.experiment(exp_id)
+        rows = exp.compare()
+        assert len(rows) == 2
+        ref_row = next(r for r in rows if r["is_reference"])
+        arm_row = next(r for r in rows if not r["is_reference"])
+        assert ref_row["verdict"] == "reference"
+        assert arm_row["verdict"] == "better"
+        assert arm_row["delta"] == pytest.approx(0.25)
+        assert arm_row["q_value"] < 0.01
+
+        md = exp.to_markdown()
+        tex = exp.to_latex()
+        assert "eval/acc" in md and "**" in md
+        assert "\\begin{tabular}" in tex and "\\textbf{" in tex
+
+        delta_m = exp.metrics(keys=["eval/acc"], aggregate="mean_ci", reference_arm_id=ref_row["arm_id"])
+        assert len(delta_m["series"]["eval/acc"]) == 1
+        assert delta_m["series"]["eval/acc"][0]["y"][0] == pytest.approx(0.25)

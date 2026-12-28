@@ -12,6 +12,7 @@ import type {
   ProjectDetail,
   RegisteredCluster,
   Results,
+  ResultsQuery,
   Sweep,
 } from './types'
 import { devPath, experimentPath, projectPath } from '../router'
@@ -58,8 +59,14 @@ export const api = {
     post<ExperimentSummary>(experimentPath(id), patch, 'PATCH'),
   create: (raw_yaml: string) => post<Created>('/experiments', { raw_yaml }),
   metrics: (id: string, query: ExperimentQuery) => get<ExperimentMetrics>(experimentPath(id) + '/metrics', query, { experiment_id: id }),
-  results: (id: string) => get<Results>(experimentPath(id) + '/results', undefined, { experiment_id: id }),
-  csv: (id: string) => root + experimentPath(id) + '/results.csv',
+  results: (id: string, query?: ResultsQuery) => get<Results>(experimentPath(id) + '/results', query, { experiment_id: id }),
+  csv: (id: string, query?: ResultsQuery) => {
+    const qs = new URLSearchParams()
+    for (const [key, value] of Object.entries(query ?? {})) {
+      if (value != null) qs.set(key, String(value))
+    }
+    return root + experimentPath(id) + '/results.csv' + (qs.size ? '?' + qs : '')
+  },
   export: (id: string) => get<Pick<Created, 'experiment_id' | 'name' | 'project' | 'varying_keys'> &
     { rows: Record<string, unknown>[] }>(experimentPath(id) + '/export'),
   active: () => get<ActiveRuns>('/active'),
