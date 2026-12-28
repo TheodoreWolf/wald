@@ -3,7 +3,7 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "wald"
+name = "wald-ml"
 version = "0.1.0"
 description = "Lightweight, self-hosted experiment tracker with controlled sweeps and hardware profiling."
 readme = "README.md"
