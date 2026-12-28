@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">Wald — blue airplane with pink observations</title>
+  <defs>
+    <clipPath id="plane">
+      <path d="M256 68
+        C277 68 286 111 287 158
+        L302 159 V149 A22 22 0 0 1 346 149 V163
+        L455 180 Q496 186 496 211
+        Q496 234 459 243 Q392 260 296 268
+        Q286 269 285 280 L274 386 L320 395
+        Q323 381 331 381 C349 381 349 441 331 441
+        Q325 441 320 432 Q256 436 192 432
+        Q187 441 181 441 C163 441 163 381 181 381
+        Q189 381 192 395 L238 386 L227 280
+        Q226 269 216 268 Q120 260 53 243
+        Q16 234 16 211 Q16 186 57 180
+        L166 163 V149 A22 22 0 0 1 210 149 V159
+        L225 158 C226 111 235 68 256 68 Z"/>
+    </clipPath>
+    <radialGradient id="blue" cx="50%" cy="40%" r="55%">
+      <stop stop-color="#150163"/>
+      <stop offset=".42" stop-color="#1708ab"/>
+      <stop offset=".86" stop-color="#122af4"/>
+      <stop offset="1" stop-color="#0f52ff"/>
+    </radialGradient>
+    <radialGradient id="nose" gradientUnits="userSpaceOnUse" cx="237" cy="60" r="123">
+      <stop stop-color="#12b3ff"/>
+      <stop offset=".32" stop-color="#085eff" stop-opacity=".85"/>
+      <stop offset=".66" stop-color="#122af4" stop-opacity=".6"/>
+      <stop offset="1" stop-color="#122af4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="field">
+      <stop stop-color="#d20bab"/>
+      <stop offset=".21" stop-color="#c806a8" stop-opacity=".86"/>
+      <stop offset=".44" stop-color="#8802b8" stop-opacity=".55"/>
+      <stop offset=".7" stop-color="#5408d0" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#4211bc" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="peak">
+      <stop stop-color="#fe21ba"/>
+      <stop offset=".33" stop-color="#fe21ba" stop-opacity=".72"/>
+      <stop offset=".65" stop-color="#fe21ba" stop-opacity=".23"/>
+      <stop offset="1" stop-color="#fe21ba" stop-opacity="0"/>
+    </radialGradient>
+    <g id="hit">
+      <circle r="31" fill="url(#peak)"/>
+      <circle r="6.2" fill="#ff8eff"/>
+    </g>
+  </defs>
+  <g clip-path="url(#plane)">
+    <rect x="16" y="68" width="480" height="373" fill="url(#blue)"/>
+    <rect x="16" y="68" width="480" height="373" fill="url(#nose)"/>
+    <g fill="url(#field)">
+      <circle cx="58" cy="207" r="89"/>
+      <circle cx="82" cy="232" r="89"/>
+      <circle cx="119" cy="211" r="89"/>
+      <circle cx="372" cy="225" r="89"/>
+      <circle cx="411" cy="197" r="89"/>
+      <circle cx="400" cy="238" r="89"/>
+      <circle cx="449" cy="215" r="89"/>
+      <circle cx="263" cy="178" r="101"/>
+      <circle cx="228" cy="211" r="100"/>
+      <circle cx="273" cy="231" r="99"/>
+      <circle cx="248" cy="278" r="94"/>
+      <circle cx="262" cy="326" r="94"/>
+      <circle cx="248" cy="411" r="88"/>
+    </g>
+    <use xlink:href="#hit" x="58" y="207"/>
+    <use xlink:href="#hit" x="82" y="232"/>
+    <use xlink:href="#hit" x="119" y="211"/>
+    <use xlink:href="#hit" x="372" y="225"/>
+    <use xlink:href="#hit" x="411" y="197"/>
+    <use xlink:href="#hit" x="400" y="238"/>
+    <use xlink:href="#hit" x="449" y="215"/>
+    <use xlink:href="#hit" x="263" y="178"/>
+    <use xlink:href="#hit" x="228" y="211"/>
+    <use xlink:href="#hit" x="273" y="231"/>
+    <use xlink:href="#hit" x="248" y="278"/>
+    <use xlink:href="#hit" x="262" y="326"/>
+    <use xlink:href="#hit" x="248" y="411"/>
+  </g>
+</svg>
