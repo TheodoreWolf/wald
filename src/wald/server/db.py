@@ -15,12 +15,14 @@ from uuid import uuid4
 
 from wald.spec import build_strategy, parse_experiment_yaml, validate_project_name
 from wald.types import (
+    DEFAULT_CI_LEVEL,
     DEFAULT_CLUSTER_POLL_SECONDS,
     DEFAULT_DEV_TTL_DAYS,
     DEFAULT_LEASE_SECONDS,
     DEFAULT_MAX_CHART_POINTS,
     DEFAULT_RECENT_FINISHED_HOURS,
     MAX_CLUSTER_POLL_SECONDS,
+    MAX_EVAL_SAMPLES,
     MIN_CLUSTER_POLL_SECONDS,
     TERMINAL_STATUSES,
     ClusterStatus,
@@ -28,7 +30,25 @@ from wald.types import (
     is_system_metric,
 )
 
-from .chunks import append_points, decode_chunk, iter_points, mean_std, read_aggregate, read_curve
+from .chunks import (
+    append_points,
+    decode_chunk,
+    decode_item_ids,
+    decode_scores,
+    encode_item_ids,
+    encode_scores,
+    iter_points,
+    read_aggregate_detailed,
+    read_curve,
+    read_difference_curve,
+    read_tail_mean,
+)
+from .stats import (
+    EvalSnapshot,
+    compare_arms_to_reference,
+    eval_arm_summary,
+    summarize_arm_metric,
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -99,9 +119,29 @@ CREATE TABLE IF NOT EXISTS ingest_streams (
     run_kind TEXT NOT NULL, run_id TEXT NOT NULL, stream_id TEXT NOT NULL, ack_offset INTEGER NOT NULL,
     PRIMARY KEY (run_kind, run_id, stream_id)
 );
+CREATE TABLE IF NOT EXISTS eval_samples (
+    id INTEGER PRIMARY KEY,
+    run_kind TEXT NOT NULL CHECK(run_kind IN ('attempt','dev')),
+    run_id TEXT NOT NULL,
+    metric_key TEXT NOT NULL,
+    step REAL NOT NULL,
+    wall_time REAL NOT NULL,
+    n INTEGER NOT NULL,
+    mean REAL NOT NULL,
+    std REAL,
+    is_binary INTEGER NOT NULL DEFAULT 0,
+    k INTEGER,
+    paired_items INTEGER NOT NULL DEFAULT 0,
+    scores_zstd BLOB,
+    item_ids_zstd BLOB,
+    UNIQUE(run_kind, run_id, metric_key, step)
+);
+CREATE INDEX IF NOT EXISTS eval_samples_lookup
+    ON eval_samples(run_kind, run_id, metric_key, step DESC);
 DROP TRIGGER IF EXISTS delete_dev_chunks;
 CREATE TRIGGER delete_dev_chunks AFTER DELETE ON dev_runs BEGIN
     DELETE FROM metric_chunks WHERE run_kind='dev' AND run_id=OLD.id;
+    DELETE FROM eval_samples WHERE run_kind='dev' AND run_id=OLD.id;
     DELETE FROM ingest_streams WHERE run_kind='dev' AND run_id=OLD.id;
 END;
 """
@@ -538,6 +578,7 @@ def _unacked_events(conn, kind, run_id, stream_id, events):
 
 def _parse_events(events):
     points = defaultdict(list)
+    eval_records = []
     summary = {}
     provenance = {}
     terminal = None
@@ -553,6 +594,74 @@ def _parse_events(events):
                         raise ValueError("Metrics must be finite numbers")
                     points[key].append((step, wall, value))
                     summary[key] = value
+            case "eval_samples":
+                key = event.get("key")
+                step, wall = event.get("step"), event.get("wall_time")
+                n = event.get("n")
+                mean = event.get("mean")
+                std = event.get("std")
+                is_binary = bool(event.get("is_binary", False))
+                k = event.get("k")
+                paired_items = bool(event.get("paired_items", False))
+                scores = event.get("scores")
+                item_ids = event.get("item_ids")
+                if not isinstance(key, str) or not key:
+                    raise ValueError("Eval sample key must be a non-empty string")
+                if not all(
+                    isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                    for v in (step, wall, mean)
+                ):
+                    raise ValueError("Eval sample step, wall_time, and mean must be finite numbers")
+                if (
+                    not isinstance(n, int)
+                    or isinstance(n, bool)
+                    or n < 1
+                    or n > MAX_EVAL_SAMPLES
+                ):
+                    raise ValueError(f"Eval sample n must be an integer in [1, {MAX_EVAL_SAMPLES}]")
+                if std is not None and (
+                    not isinstance(std, (int, float))
+                    or isinstance(std, bool)
+                    or not math.isfinite(std)
+                    or std < 0
+                ):
+                    raise ValueError("Eval sample std must be finite and non-negative")
+                if k is not None and (
+                    not isinstance(k, int) or isinstance(k, bool) or not (0 <= k <= n)
+                ):
+                    raise ValueError("Eval sample k must be an integer in [0, n]")
+                if scores is not None:
+                    if not isinstance(scores, list) or len(scores) != n:
+                        raise ValueError("Eval scores length must equal n")
+                    if not all(
+                        isinstance(v, (int, float))
+                        and not isinstance(v, bool)
+                        and math.isfinite(v)
+                        for v in scores
+                    ):
+                        raise ValueError("Eval scores must be finite numbers")
+                if item_ids is not None:
+                    if not isinstance(item_ids, list) or len(item_ids) != n:
+                        raise ValueError("Eval item_ids length must equal n")
+                    if not all(isinstance(v, str) for v in item_ids) or len(set(item_ids)) != n:
+                        raise ValueError("Eval item_ids must be unique strings")
+                    paired_items = True
+                eval_records.append(
+                    dict(
+                        key=key,
+                        step=float(step),
+                        wall_time=float(wall),
+                        n=n,
+                        mean=float(mean),
+                        std=float(std) if std is not None else None,
+                        is_binary=is_binary,
+                        k=k,
+                        paired_items=paired_items,
+                        scores=scores,
+                        item_ids=item_ids,
+                    )
+                )
+                summary.setdefault(key, float(mean))
             case "summary":
                 summary.update(event["values"])
             case "provenance":
@@ -564,7 +673,7 @@ def _parse_events(events):
                     raise ValueError("Invalid status")
             case _:
                 raise ValueError("Unknown event type")
-    return points, summary, provenance, terminal
+    return points, eval_records, summary, provenance, terminal
 
 
 _DEV_STALE_MESSAGE = "Marked lost: no telemetry received before stale timeout"
@@ -994,13 +1103,41 @@ class Database:
             result = dict(accepted=len(events), skipped=total - len(events), run_id=run_id)
             if not events:
                 return result
-            points, summary, provenance, terminal = _parse_events(events)
+            points, eval_records, summary, provenance, terminal = _parse_events(events)
             scope = _scope(row)
             for key, values in points.items():
                 append_points(conn, run_kind, run_id, key, values)
-            if points:
+            for rec in eval_records:
+                conn.execute(
+                    """INSERT INTO eval_samples
+                       (run_kind, run_id, metric_key, step, wall_time, n, mean, std,
+                        is_binary, k, paired_items, scores_zstd, item_ids_zstd)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(run_kind, run_id, metric_key, step) DO UPDATE SET
+                         wall_time=excluded.wall_time, n=excluded.n, mean=excluded.mean,
+                         std=excluded.std, is_binary=excluded.is_binary, k=excluded.k,
+                         paired_items=excluded.paired_items,
+                         scores_zstd=excluded.scores_zstd, item_ids_zstd=excluded.item_ids_zstd""",
+                    (
+                        run_kind,
+                        run_id,
+                        rec["key"],
+                        rec["step"],
+                        rec["wall_time"],
+                        rec["n"],
+                        rec["mean"],
+                        rec["std"],
+                        int(rec["is_binary"]),
+                        rec["k"],
+                        int(rec["paired_items"]),
+                        encode_scores(rec["scores"]) if rec["scores"] is not None else None,
+                        encode_item_ids(rec["item_ids"]) if rec["item_ids"] is not None else None,
+                    ),
+                )
+            notified_keys = list(dict.fromkeys([*points, *(r["key"] for r in eval_records)]))
+            if notified_keys:
                 notifications.append(
-                    ("metrics", dict(scope, run_kind=run_kind, run_id=run_id, keys=list(points)))
+                    ("metrics", dict(scope, run_kind=run_kind, run_id=run_id, keys=notified_keys))
                 )
             merged = _json(json.loads(row["summary_json"]) | summary)
             meta = _json(json.loads(row["provenance_json"]) | provenance)
@@ -1154,6 +1291,11 @@ class Database:
         with self.transaction() as conn:
             dev = _record(_one(conn, _DEV + " WHERE d.id=?", (dev_run_id,)))
             dev["metric_keys"] = _keys(conn, "dev", dev_run_id)
+            eval_rows = _latest_eval_samples(conn, "dev", [dev_run_id])
+            dev["eval_stats"] = {
+                key: eval_arm_summary([snap])
+                for (_rid, key), snap in sorted(eval_rows.items())
+            }
             return dev
 
     def update_dev_run(self, dev_run_id, pinned=None, name=None):
@@ -1996,8 +2138,34 @@ class Database:
             exp["metric_keys"] = _keys(conn, "attempt", experiment_id)
             return exp
 
-    def results(self, experiment_id):
+    def results(
+        self,
+        experiment_id,
+        *,
+        reference: str | None = None,
+        paired: bool = True,
+        test: str = "t",
+        correction: str = "holm",
+        ci_level: float = DEFAULT_CI_LEVEL,
+        reduction: str = "last",
+        rope: float | None = None,
+        scope: str = "auto",
+    ):
+        if reduction not in ("last", "tail_mean"):
+            raise ValueError("reduction must be 'last' or 'tail_mean'")
         exp = self.experiment(experiment_id)
+        arm_ids = [arm["id"] for arm in exp["arms"]]
+        arm_by_id = {arm["id"]: arm for arm in exp["arms"]}
+        if reference is None:
+            baseline = next((arm["id"] for arm in exp["arms"] if arm["is_baseline"]), None)
+            reference_arm_id = baseline
+        elif reference in ("", "none"):
+            reference_arm_id = None
+        else:
+            if reference not in arm_by_id:
+                raise ValueError(f"Unknown reference arm '{reference}'")
+            reference_arm_id = reference
+
         attempts = defaultdict(list)
         for attempt in exp["attempts"]:
             attempts[attempt["trial_id"]].append(attempt)
@@ -2005,41 +2173,226 @@ class Database:
         for trial in exp["trials"]:
             trial["attempts"] = attempts[trial["id"]]
             trials[trial["arm_id"]].append(trial)
-        keys = set()
-        rows = []
+
+        completed_attempt_ids = [
+            t["latest_attempt_id"]
+            for t in exp["trials"]
+            if t["status"] == "completed" and t["latest_attempt_id"]
+        ]
+        with self.transaction() as conn:
+            eval_by_attempt_key = _latest_eval_samples(conn, "attempt", completed_attempt_ids)
+            tail_cache: dict[tuple[str, str], float | None] = {}
+            if reduction == "tail_mean" and completed_attempt_ids:
+                for aid in completed_attempt_ids:
+                    for key, _ in _metric_counts(conn, "attempt", aid, None, "experiment"):
+                        tail_cache[aid, key] = read_tail_mean(conn, "attempt", aid, key)
+
+        all_keys: set[str] = set()
+        arm_seed_values: dict[str, dict[str, dict[int, float]]] = defaultdict(
+            lambda: {aid: {} for aid in arm_ids}
+        )
+        arm_eval_snaps: dict[str, dict[str, list[EvalSnapshot]]] = defaultdict(
+            lambda: {aid: [] for aid in arm_ids}
+        )
+        arm_interim: dict[str, bool] = {}
+
         for arm in exp["arms"]:
-            members = trials[arm["id"]]
-            values = defaultdict(list)
+            aid = arm["id"]
+            members = trials[aid]
+            arm_interim[aid] = any(t["status"] in ("pending", "running") for t in members)
             for trial in members:
                 if trial["status"] != "completed":
                     continue
+                seed = int(trial["seed"])
+                att_id = trial["latest_attempt_id"]
                 summary = trial["summary"].copy()
                 if exp["metric_name"] and trial["objective_value"] is not None:
                     summary[exp["metric_name"]] = trial["objective_value"]
-                for key, value in summary.items():
-                    if not is_system_metric(key) and isinstance(value, (int, float)):
-                        values[key].append(value)
-            metrics = {}
-            for key, series in values.items():
-                mean, std = mean_std(series)
-                metrics[key] = dict(mean=mean, std=std, n=len(series))
-            keys.update(metrics)
+                trial_reduced: dict[str, float] = {}
+                trial_keys = {
+                    k
+                    for k, v in summary.items()
+                    if not is_system_metric(k)
+                    and isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and math.isfinite(v)
+                }
+                if att_id:
+                    for (rid, ekey), snap in eval_by_attempt_key.items():
+                        if rid == att_id and not is_system_metric(ekey):
+                            trial_keys.add(ekey)
+                            arm_eval_snaps[ekey][aid].append(
+                                EvalSnapshot(
+                                    seed=seed,
+                                    n=snap.n,
+                                    mean=snap.mean,
+                                    std=snap.std,
+                                    is_binary=snap.is_binary,
+                                    k=snap.k,
+                                    paired_items=snap.paired_items,
+                                    scores=snap.scores,
+                                    item_ids=snap.item_ids,
+                                )
+                            )
+                for key in trial_keys:
+                    val: float | None = None
+                    if reduction == "tail_mean" and att_id and (att_id, key) in tail_cache:
+                        val = tail_cache[att_id, key]
+                    if val is None and key in summary:
+                        raw = summary[key]
+                        if (
+                            isinstance(raw, (int, float))
+                            and not isinstance(raw, bool)
+                            and math.isfinite(raw)
+                        ):
+                            val = float(raw)
+                    if val is None and att_id and (att_id, key) in eval_by_attempt_key:
+                        val = eval_by_attempt_key[att_id, key].mean
+                    if val is not None:
+                        arm_seed_values[key][aid][seed] = val
+                        trial_reduced[key] = val
+                        all_keys.add(key)
+                trial["reduced_values"] = trial_reduced
+
+        metric_keys = sorted(all_keys)
+        has_eval_samples = bool(eval_by_attempt_key)
+        n_expected = len(exp["seeds"])
+
+        comparisons_by_key: dict[str, dict[str, dict]] = {}
+        if reference_arm_id is not None:
+            for key in metric_keys:
+                goal = (
+                    exp["metric_goal"]
+                    if key == exp["metric_name"] and exp["metric_goal"]
+                    else "maximize"
+                )
+                comparisons_by_key[key] = compare_arms_to_reference(
+                    arm_seed_values[key],
+                    reference_arm_id,
+                    arm_eval_snapshots=arm_eval_snaps.get(key),
+                    arm_interim=arm_interim,
+                    goal=goal,
+                    paired=paired,
+                    test=test,
+                    correction=correction,
+                    ci_level=ci_level,
+                    rope=rope,
+                    scope=scope,
+                    metric_key=key,
+                )
+
+        rows = []
+        for arm in exp["arms"]:
+            aid = arm["id"]
+            members = trials[aid]
+            metrics_out = {}
+            arm_cmps = {}
+            for key in metric_keys:
+                svals = arm_seed_values[key][aid]
+                snaps = arm_eval_snaps[key][aid]
+                if svals or snaps:
+                    metrics_out[key] = summarize_arm_metric(
+                        svals,
+                        n_expected=n_expected,
+                        ci_level=ci_level,
+                        eval_snapshots=snaps,
+                        seed_salt=f"{experiment_id}:{aid}:{key}",
+                    )
+                if key in comparisons_by_key and aid in comparisons_by_key[key]:
+                    arm_cmps[key] = comparisons_by_key[key][aid]
             rows.append(
                 dict(
-                    arm_id=arm["id"],
+                    arm_id=aid,
                     label=arm["label"],
                     is_baseline=arm["is_baseline"],
                     oat_factor=arm["oat_factor"],
                     trials=members,
-                    metrics=metrics,
+                    metrics=metrics_out,
+                    comparisons=arm_cmps,
                     varying_kwargs=_varying(exp, arm),
                     progress=Counter(t["status"] for t in members),
                 )
             )
+
+        # Headline readout for primary target metric (used by HypothesisBanner & read client)
+        target = exp["metric_name"]
+        headline = None
+        if target and target in all_keys:
+            any_floor = any(
+                bool(((r["metrics"].get(target) or {}).get("eval") or {}).get("variance_floor_warning"))
+                for r in rows
+            )
+            if reference_arm_id is not None and target in comparisons_by_key:
+                cmps = comparisons_by_key[target]
+                counts = Counter(c["verdict"] for c in cmps.values())
+                better_arms = [
+                    (aid, c) for aid, c in cmps.items() if c["verdict"] == "better" and c["delta"] is not None
+                ]
+                sign = -1.0 if exp["metric_goal"] == "minimize" else 1.0
+                best_sig = (
+                    max(better_arms, key=lambda item: sign * item[1]["delta"])
+                    if better_arms
+                    else None
+                )
+                headline = dict(
+                    metric=target,
+                    goal=exp["metric_goal"],
+                    reference_arm_id=reference_arm_id,
+                    reference_label=arm_by_id[reference_arm_id]["label"],
+                    better=counts["better"],
+                    worse=counts["worse"],
+                    equivalent=counts["equivalent"],
+                    ns=counts["ns"],
+                    underpowered=counts["underpowered"],
+                    interim=any(arm_interim.values()),
+                    any_variance_floor_warning=any_floor,
+                    best_significant=(
+                        dict(
+                            arm_id=best_sig[0],
+                            label=arm_by_id[best_sig[0]]["label"],
+                            delta=best_sig[1]["delta"],
+                            ci_low=best_sig[1]["ci_low"],
+                            ci_high=best_sig[1]["ci_high"],
+                            q_value=best_sig[1]["q_value"],
+                            scope_used=best_sig[1]["scope_used"],
+                        )
+                        if best_sig
+                        else None
+                    ),
+                )
+            else:
+                headline = dict(
+                    metric=target,
+                    goal=exp["metric_goal"],
+                    reference_arm_id=None,
+                    reference_label=None,
+                    better=0,
+                    worse=0,
+                    equivalent=0,
+                    ns=0,
+                    underpowered=0,
+                    interim=any(arm_interim.values()),
+                    any_variance_floor_warning=any_floor,
+                    best_significant=None,
+                )
+
         return dict(
             experiment_id=experiment_id,
+            metric=exp["metric"],
             varying_keys=exp["varying_keys"],
-            metric_keys=sorted(keys),
+            metric_keys=metric_keys,
+            reference_arm_id=reference_arm_id,
+            has_eval_samples=has_eval_samples,
+            params=dict(
+                paired=paired,
+                test=test,
+                correction=correction,
+                ci_level=ci_level,
+                reduction=reduction,
+                rope=rope,
+                scope=scope,
+            ),
+            headline=headline,
             rows=rows,
         )
 
@@ -2055,6 +2408,9 @@ class Database:
         max_points=DEFAULT_MAX_CHART_POINTS,
         ema=0,
         include_failed=False,
+        ci_level: float = DEFAULT_CI_LEVEL,
+        reference_arm_id: str | None = None,
+        paired: bool = True,
     ):
         if dev_run_id:
             self.prune_expired_dev_runs()
@@ -2076,6 +2432,13 @@ class Database:
                 ]
             else:
                 _one(conn, "SELECT id FROM experiments WHERE id=?", (experiment_id,))
+                if reference_arm_id is not None:
+                    ref_row = conn.execute(
+                        "SELECT id FROM arms WHERE id=? AND experiment_id=?",
+                        (reference_arm_id, experiment_id),
+                    ).fetchone()
+                    if ref_row is None:
+                        raise ValueError(f"Unknown reference arm '{reference_arm_id}'")
                 identity = {"experiment_id": experiment_id}
                 kind = "attempt"
                 members = conn.execute(
@@ -2098,14 +2461,82 @@ class Database:
                         series[key].append(_series(member, xs, ys))
                     else:
                         groups[key, member["arm_id"]].append((member, count, offset))
-            for (key, _arm_id), curves in groups.items():
-                runs = [(member["id"], count, offset) for member, count, offset in curves]
-                reduced = read_aggregate(conn, kind, runs, key, x_axis, ema, aggregate, max_points)
-                series[key].append(_series(curves[0][0], *reduced, aggregate=True))
+
+            if reference_arm_id is not None and aggregate != "none" and not dev_run_id:
+                by_key: dict[str, dict[str, list]] = defaultdict(dict)
+                for (key, arm_id), curves in groups.items():
+                    by_key[key][arm_id] = curves
+                for key, arm_map in by_key.items():
+                    ref_curves = arm_map.get(reference_arm_id)
+                    if not ref_curves:
+                        continue
+                    ref_runs = [
+                        (int(m["seed"]), m["id"], count, offset) for m, count, offset in ref_curves
+                    ]
+                    for arm_id, curves in arm_map.items():
+                        if arm_id == reference_arm_id:
+                            continue
+                        arm_runs = [
+                            (int(m["seed"]), m["id"], count, offset) for m, count, offset in curves
+                        ]
+                        xs, ys, lo, hi, n_seeds, n_at_x, paired_used = read_difference_curve(
+                            conn,
+                            kind,
+                            arm_runs,
+                            ref_runs,
+                            key,
+                            x_axis,
+                            ema,
+                            max_points,
+                            paired=paired,
+                            ci_level=ci_level,
+                        )
+                        if xs:
+                            series[key].append(
+                                _series(
+                                    curves[0][0],
+                                    xs,
+                                    ys,
+                                    lo,
+                                    hi,
+                                    n_seeds,
+                                    aggregate=True,
+                                    n_at_x=n_at_x,
+                                    paired_used=paired_used,
+                                )
+                            )
+            else:
+                for (key, _arm_id), curves in groups.items():
+                    runs = [(member["id"], count, offset) for member, count, offset in curves]
+                    xs, ys, lo, hi, n_seeds, n_at_x = read_aggregate_detailed(
+                        conn,
+                        kind,
+                        runs,
+                        key,
+                        x_axis,
+                        ema,
+                        aggregate,
+                        max_points,
+                        ci_level=ci_level,
+                    )
+                    series[key].append(
+                        _series(
+                            curves[0][0],
+                            xs,
+                            ys,
+                            lo,
+                            hi,
+                            n_seeds,
+                            aggregate=True,
+                            n_at_x=n_at_x,
+                        )
+                    )
             return dict(
                 **identity,
                 x_axis=x_axis,
                 aggregate=aggregate,
+                ci_level=ci_level,
+                reference_arm_id=reference_arm_id if aggregate != "none" else None,
                 metric_keys=sorted(series),
                 series=series,
             )
@@ -2195,8 +2626,58 @@ def _metric_counts(conn, kind, run_id, keys, group):
             yield key, count
 
 
-def _series(member, x, y, y_low=None, y_high=None, n_seeds=1, aggregate=False):
-    return dict(
+def _latest_eval_samples(
+    conn, kind: str, run_ids: list[str]
+) -> dict[tuple[str, str], EvalSnapshot]:
+    """Return latest-step EvalSnapshot per (run_id, metric_key) for the given runs."""
+    if not run_ids:
+        return {}
+    placeholders = ",".join("?" for _ in run_ids)
+    rows = conn.execute(
+        f"""SELECT e.run_id, e.metric_key, e.n, e.mean, e.std, e.is_binary, e.k,
+                   e.paired_items, e.scores_zstd, e.item_ids_zstd
+            FROM eval_samples e
+            JOIN (
+                SELECT run_id, metric_key, max(step) AS max_step
+                FROM eval_samples
+                WHERE run_kind=? AND run_id IN ({placeholders})
+                GROUP BY run_id, metric_key
+            ) latest
+              ON e.run_kind=? AND e.run_id=latest.run_id
+             AND e.metric_key=latest.metric_key AND e.step=latest.max_step""",
+        (kind, *run_ids, kind),
+    ).fetchall()
+    out: dict[tuple[str, str], EvalSnapshot] = {}
+    for r in rows:
+        scores = decode_scores(r["scores_zstd"]) if r["scores_zstd"] is not None else None
+        item_ids = decode_item_ids(r["item_ids_zstd"]) if r["item_ids_zstd"] is not None else None
+        out[r["run_id"], r["metric_key"]] = EvalSnapshot(
+            seed=0,
+            n=int(r["n"]),
+            mean=float(r["mean"]),
+            std=float(r["std"]) if r["std"] is not None else None,
+            is_binary=bool(r["is_binary"]),
+            k=int(r["k"]) if r["k"] is not None else None,
+            paired_items=bool(r["paired_items"]),
+            scores=scores,
+            item_ids=item_ids,
+        )
+    return out
+
+
+def _series(
+    member,
+    x,
+    y,
+    y_low=None,
+    y_high=None,
+    n_seeds=1,
+    aggregate=False,
+    *,
+    n_at_x=None,
+    paired_used=None,
+):
+    out = dict(
         id=member["arm_id"] if aggregate else member["id"],
         arm_id=member["arm_id"],
         attempt_id=None if aggregate or not member["arm_id"] else member["id"],
@@ -2210,3 +2691,8 @@ def _series(member, x, y, y_low=None, y_high=None, n_seeds=1, aggregate=False):
         y_low=y_low,
         y_high=y_high,
     )
+    if n_at_x is not None:
+        out["n_at_x"] = n_at_x
+    if paired_used is not None:
+        out["paired"] = paired_used
+    return out

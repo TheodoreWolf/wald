@@ -12,13 +12,13 @@ Wald requires Python 3.11+ on a POSIX system. Choose an install target in an act
 
 ```bash
 # Client SDK and CLI (only PyYAML required)
-uv pip install wald
+uv pip install wald-ml
 
 # Client with NVIDIA GPU and psutil profiling
-uv pip install "wald[gpu]"
+uv pip install "wald-ml[gpu]"
 
 # Server with the prebuilt dashboard (no Node.js required)
-uv pip install "wald[server]"
+uv pip install "wald-ml[server]"
 ```
 
 For a local checkout, use `uv pip install -e .` for the client. To develop the server and dashboard, run these commands from the repository root with Node.js 24 installed.
@@ -86,6 +86,12 @@ def main(env: str, hidden_dim: int, lr: float, clip_eps: float, seed: int = 0) -
         with wald.section("step", step=step):  # first step tracked as prof/jit_compile_ms
             ...
         wald.log({"train/loss": loss, "eval/return": ret}, step=step)
+
+    # Optional: log per-episode RL rollouts or per-item LLM benchmark scores for eval CIs
+    wald.log_eval("eval/return", episode_returns, step=100)
+    # Or item-paired benchmark evals / summary counts:
+    # wald.log_eval("eval/gsm8k", scores, item_ids=problem_ids, step=100)
+    # wald.log_eval("eval/gsm8k", k=950, n=1319, step=100)
     return ret
 ```
 

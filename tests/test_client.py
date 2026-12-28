@@ -849,3 +849,35 @@ for lock in (True, False):
     assert status == 0, status
 """
     subprocess.run([sys.executable, "-c", script], check=True, timeout=10)
+
+
+def test_log_eval_modes_and_validation(monkeypatch):
+    monkeypatch.setenv("WALD_MODE", "offline")
+    with wald.dev(project="eval-proj", name="eval-modes") as run:
+        wald.log_eval("eval/gsm8k", [True, False, True, True], item_ids=["q0", "q1", "q2", "q3"], step=10)
+        wald.log_eval("eval/return", [10.0, 12.0, 14.0], paired_items=True, step=20)
+        wald.log_eval("eval/mmlu", k=75, n=100, step=30)
+        wald.log_eval("eval/reward", mean=5.5, std=1.2, n=50, step=40, log_scalar=False)
+        with pytest.raises(ValueError):
+            wald.log_eval("eval/bad", [1.0, 2.0], item_ids=["a"])  # length mismatch
+        with pytest.raises(ValueError):
+            wald.log_eval("eval/bad", [1.0, 2.0], item_ids=["a", "a"])  # duplicate ids
+        with pytest.raises(ValueError):
+            wald.log_eval("eval/bad", k=101, n=100)  # k > n
+        with pytest.raises(ValueError):
+            wald.log_eval("eval/bad")  # no mode
+
+    events = read_events(run.wal_path)
+    eval_events = [e for e in events if e["type"] == "eval_samples"]
+    metric_events = [e for e in events if e["type"] == "metrics"]
+    assert len(eval_events) == 4
+    assert len(metric_events) == 3  # 4th used log_scalar=False
+
+    e0, e1, e2, e3 = eval_events
+    assert e0["key"] == "eval/gsm8k" and e0["is_binary"] is True and e0["k"] == 3 and e0["n"] == 4
+    assert e0["scores"] == [1, 0, 1, 1] and e0["item_ids"] == ["q0", "q1", "q2", "q3"]
+    assert e0["paired_items"] is True and e0["step"] == 10
+    assert e1["key"] == "eval/return" and e1["is_binary"] is False and e1["paired_items"] is True
+    assert e1["mean"] == pytest.approx(12.0) and e1["std"] == pytest.approx(2.0)
+    assert e2["key"] == "eval/mmlu" and e2["is_binary"] is True and e2["k"] == 75 and e2["n"] == 100
+    assert e3["key"] == "eval/reward" and e3["mean"] == 5.5 and e3["std"] == 1.2 and e3["n"] == 50

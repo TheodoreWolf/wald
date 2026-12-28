@@ -5,7 +5,7 @@ import type { DevRun } from '../api/types'
 import { Badge, Empty, Load, Properties, Tabs, Title } from '../components/Common'
 import { Charts } from '../components/Charts'
 import { Icon } from '../components/Icon'
-import { time } from '../format'
+import { number, time } from '../format'
 import { devPath, Link, navigate, projectPath } from '../router'
 
 function lifetime(run: DevRun, now: number) {
@@ -134,6 +134,18 @@ export function DevDetailPage({ id, tab }: { id: string; tab: string | null }) {
     return <>
       <Link className="crumb" href={back}>{run.project && run.project + ' / '}Dev / Debug</Link>
       <Title name={run.name || id} actions={<Actions run={run} now={now} back={back} />}><Badge status={run.status} /></Title>
+      {run.eval_stats && Object.keys(run.eval_stats).length > 0 && (
+        <section className="panel dev-evals row">
+          <h4>Eval CIs (95%)</h4>
+          {Object.entries(run.eval_stats).map(([k, s]) => s && (
+            <span key={k} className="cluster-pill">
+              {k}: <b>{number(s.mean)}</b>
+              {s.ci_low != null && s.ci_high != null && ` [${number(s.ci_low)}, ${number(s.ci_high)}]`}
+              {` (N=${s.n_items}, ${s.method})`}
+            </span>
+          ))}
+        </section>
+      )}
       <Tabs active={tab || 'curves'} tabs={[
         ['curves', 'Curves', 'curves'], ['system', 'System & Profiling', 'chip'], ['details', 'Config & Errors', 'spec'],
       ]} />

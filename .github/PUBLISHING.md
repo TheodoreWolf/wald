@@ -12,7 +12,7 @@
 
 | Field | Value |
 | --- | --- |
-| PyPI project name | `wald` |
+| PyPI project name | `wald-ml` |
 | Owner | `TheodoreWolf` |
 | Repository name | `wald` |
 | Workflow name | `publish.yml` |
@@ -32,7 +32,7 @@ the name. No PyPI token is needed in GitHub.
    both distributions as a GitHub artifact.
 3. To release, run the workflow on `main` with **Publish the tested distributions
    to PyPI** checked. The upload job uses the files tested in that run.
-   Verify the resulting [project page](https://pypi.org/project/wald/).
+   Verify the resulting [project page](https://pypi.org/project/wald-ml/).
 
 ## Local build
 

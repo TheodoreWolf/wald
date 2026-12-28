@@ -9,7 +9,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, FiniteFloat, ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from wald.types import DEFAULT_DEV_TTL_DAYS, DEFAULT_LEASE_SECONDS, RunKind
+from wald.types import DEFAULT_DEV_TTL_DAYS, DEFAULT_LEASE_SECONDS, MAX_EVAL_SAMPLES, RunKind
 
 from .db import Database
 
@@ -82,11 +82,28 @@ class Provenance(Event):
     data: dict
 
 
+class EvalSamples(Event):
+    type: Literal["eval_samples"]
+    key: str = Field(min_length=1)
+    step: FiniteFloat
+    wall_time: FiniteFloat
+    n: int = Field(ge=1, le=MAX_EVAL_SAMPLES)
+    mean: FiniteFloat
+    std: FiniteFloat | None = Field(default=None, ge=0)
+    is_binary: bool = False
+    k: int | None = Field(default=None, ge=0)
+    paired_items: bool = False
+    scores: list[FiniteFloat] | None = None
+    item_ids: list[str] | None = None
+
+
 class Batch(BaseModel):
     run_id: str
     run_kind: RunKind
     stream_id: str | None = None
-    events: list[Annotated[Metrics | Summary | Status | Provenance, Field(discriminator="type")]]
+    events: list[
+        Annotated[Metrics | Summary | Status | Provenance | EvalSamples, Field(discriminator="type")]
+    ]
 
 
 def _gunzip(body):

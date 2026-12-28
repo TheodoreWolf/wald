@@ -104,6 +104,7 @@ export interface DevRun extends Execution {
 }
 export interface DevDetail extends DevRun {
   metric_keys: string[]
+  eval_stats?: Record<string, EvalStats | null>
 }
 export interface ActiveRuns {
   attempts: (Attempt & { project: string; experiment_name: string; trial_index: number; seed: number; arm_id: string })[]
@@ -266,10 +267,140 @@ export interface Project {
 export interface ProjectDetail extends Project {
   experiments: ExperimentSummary[]
 }
+export type StatTest = 't' | 'bootstrap' | 'permutation'
+export type StatCorrection = 'holm' | 'bh' | 'none'
+export type StatReduction = 'last' | 'tail_mean'
+export type StatScope = 'auto' | 'seeds' | 'eval' | 'hierarchical'
+export type StatVerdict = 'better' | 'worse' | 'equivalent' | 'ns' | 'underpowered'
+
+export interface ResultsQuery {
+  reference?: string
+  paired?: boolean
+  test?: StatTest
+  correction?: StatCorrection
+  ci_level?: number
+  reduction?: StatReduction
+  rope?: number
+  scope?: StatScope
+}
+
+export interface EvalStats {
+  n_seeds: number
+  n_items: number
+  total_items: number
+  is_binary: boolean
+  k: number | null
+  mean: number | null
+  std: number | null
+  se: number | null
+  ci_low: number | null
+  ci_high: number | null
+  method: string
+  paired_items: boolean
+  seed_variance_share: number | null
+  eval_variance_share: number | null
+  variance_floor_warning: boolean
+  hierarchical_se: number | null
+  hierarchical_ci_low: number | null
+  hierarchical_ci_high: number | null
+}
+
+export interface MetricStats {
+  mean: number | null
+  std: number | null
+  se: number | null
+  ci_low: number | null
+  ci_high: number | null
+  ci_level: number
+  iqm: number | null
+  iqm_ci_low: number | null
+  iqm_ci_high: number | null
+  median: number | null
+  q25: number | null
+  q75: number | null
+  n: number
+  n_expected: number
+  eval: EvalStats | null
+}
+
+export interface EvalComparison {
+  delta: number | null
+  ci_low: number | null
+  ci_high: number | null
+  p_value: number | null
+  method: string
+  paired_items: boolean
+  n_items: number
+}
+
+export interface ArmComparison {
+  reference_arm_id: string
+  scope_used: 'seeds' | 'eval' | 'hierarchical'
+  test_used: string
+  paired: boolean
+  paired_n: number
+  paired_wins: number | null
+  paired_ties: number | null
+  paired_items: boolean
+  n_items: number | null
+  delta: number | null
+  delta_pct: number | null
+  ci_low: number | null
+  ci_high: number | null
+  p_value: number | null
+  q_value: number | null
+  correction: StatCorrection
+  prob_improvement: number | null
+  prob_improvement_ci_low: number | null
+  prob_improvement_ci_high: number | null
+  mde: number | null
+  seeds_for_80pct_power: number | null
+  small_n_warning: boolean
+  interim: boolean
+  verdict: StatVerdict
+  eval_comparison: EvalComparison | null
+}
+
+export interface ResultsHeadline {
+  metric: string
+  goal: 'maximize' | 'minimize' | null
+  reference_arm_id: string | null
+  reference_label: string | null
+  better: number
+  worse: number
+  equivalent: number
+  ns: number
+  underpowered: number
+  interim: boolean
+  any_variance_floor_warning: boolean
+  best_significant: {
+    arm_id: string
+    label: string
+    delta: number
+    ci_low: number | null
+    ci_high: number | null
+    q_value: number | null
+    scope_used: string
+  } | null
+}
+
 export interface Results {
   experiment_id: string
+  metric: { name: string; goal: 'maximize' | 'minimize' } | null
   varying_keys: string[]
   metric_keys: string[]
+  reference_arm_id: string | null
+  has_eval_samples: boolean
+  params: {
+    paired: boolean
+    test: StatTest
+    correction: StatCorrection
+    ci_level: number
+    reduction: StatReduction
+    rope: number | null
+    scope: StatScope
+  }
+  headline: ResultsHeadline | null
   rows: {
     arm_id: string
     label: string
@@ -277,7 +408,8 @@ export interface Results {
     oat_factor: string | null
     progress: Partial<Record<Status, number>>
     varying_kwargs: Config
-    metrics: Record<string, { mean: number; std: number; n: number }>
-    trials: (Trial & {attempts: Attempt[]})[]
+    metrics: Record<string, MetricStats>
+    comparisons: Record<string, ArmComparison>
+    trials: (Trial & { attempts: Attempt[]; reduced_values?: Record<string, number> })[]
   }[]
 }

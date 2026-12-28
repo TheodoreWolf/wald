@@ -15,6 +15,7 @@ from starlette.exceptions import HTTPException
 
 from wald import __version__
 from wald.types import (
+    DEFAULT_CI_LEVEL,
     DEFAULT_CLUSTER_POLL_SECONDS,
     DEFAULT_MAX_CHART_POINTS,
     DEFAULT_RECENT_FINISHED_HOURS,
@@ -68,8 +69,22 @@ class ChartQuery(BaseModel):
 
 
 class ExperimentChartQuery(ChartQuery):
-    aggregate: Literal["none", "mean_std", "median_iqr"] = "none"
+    aggregate: Literal["none", "mean_ci", "iqm_ci", "mean_std", "median_iqr"] = "none"
     include_failed: bool = False
+    ci_level: Annotated[float, Query(ge=0.5, lt=1.0)] = DEFAULT_CI_LEVEL
+    reference_arm_id: str | None = None
+    paired: bool = True
+
+
+class ResultsQuery(BaseModel):
+    reference: str | None = None
+    paired: bool = True
+    test: Literal["t", "bootstrap", "permutation"] = "t"
+    correction: Literal["holm", "bh", "none"] = "holm"
+    ci_level: Annotated[float, Query(ge=0.5, lt=1.0)] = DEFAULT_CI_LEVEL
+    reduction: Literal["last", "tail_mean"] = "last"
+    rope: Annotated[float | None, Query(ge=0.0)] = None
+    scope: Literal["auto", "seeds", "eval", "hierarchical"] = "auto"
 
 
 def _csv_safe(value):
@@ -82,16 +97,39 @@ def _csv(results):
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     varying = results["varying_keys"]
-    stats = [(key, stat) for key in results["metric_keys"] for stat in ("mean", "std", "n")]
-    headers = ["arm_id", "label", *varying, *(f"{k}_{s}" for k, s in stats)]
+    has_ref = results.get("reference_arm_id") is not None
+    metric_stats = ("mean", "std", "ci_low", "ci_high", "iqm", "n")
+    cmp_stats = (
+        ("delta", "delta_ci_low", "delta_ci_high", "p_value", "q_value", "prob_improvement", "verdict")
+        if has_ref
+        else ()
+    )
+    headers = ["arm_id", "label", *varying]
+    for key in results["metric_keys"]:
+        headers.extend(f"{key}_{s}" for s in metric_stats)
+        headers.extend(f"{key}_{s}" for s in cmp_stats)
     writer.writerow(map(_csv_safe, headers))
+    cmp_key_map = {
+        "delta": "delta",
+        "delta_ci_low": "ci_low",
+        "delta_ci_high": "ci_high",
+        "p_value": "p_value",
+        "q_value": "q_value",
+        "prob_improvement": "prob_improvement",
+        "verdict": "verdict",
+    }
     for row in results["rows"]:
         cells = [
             row["arm_id"],
             row["label"],
             *(row["varying_kwargs"][k] for k in varying),
-            *(row["metrics"].get(k, {}).get(s) for k, s in stats),
         ]
+        for key in results["metric_keys"]:
+            m = row["metrics"].get(key, {})
+            cells.extend(m.get(s) for s in metric_stats)
+            if has_ref:
+                c = (row.get("comparisons") or {}).get(key, {})
+                cells.extend(c.get(cmp_key_map[s]) for s in cmp_stats)
         writer.writerow(map(_csv_safe, cells))
     return Response(
         output.getvalue(),
@@ -134,12 +172,12 @@ def ui_router(db: Database, broker: SSEBroker, monitor: ClusterMonitor | None = 
         return db.metrics(experiment_id=experiment_id, **query.model_dump())
 
     @router.get("/experiments/{experiment_id}/results")
-    def results(experiment_id: str):
-        return db.results(experiment_id)
+    def results(experiment_id: str, query: Annotated[ResultsQuery, Query()]):
+        return db.results(experiment_id, **query.model_dump())
 
     @router.get("/experiments/{experiment_id}/results.csv")
-    def results_csv(experiment_id: str):
-        return _csv(db.results(experiment_id))
+    def results_csv(experiment_id: str, query: Annotated[ResultsQuery, Query()]):
+        return _csv(db.results(experiment_id, **query.model_dump()))
 
     @router.get("/experiments/{experiment_id}/export")
     def export(experiment_id: str, keys: str | None = None, include_system: bool = False):

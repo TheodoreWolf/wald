@@ -598,3 +598,51 @@ button.mini { min-height: 27px; padding: 3px 8px; font-size: 12px }
   .appearance-preview > .row { gap: 5px }
   .appearance-preview .status { padding: 3px 6px; font-size: 11px; gap: 4px }
 }
+
+/* Statistical significance, Forest Plot & Eval Diagnostics */
+.hypothesis-stat-readout { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--edge); gap: 8px; font-size: 12px }
+.stat-pill {
+  display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 20px;
+  font: 11.5px var(--mono); font-weight: 560; white-space: nowrap;
+}
+.stat-pill small { font-size: 10px; opacity: .82; color: inherit }
+.stat-pill.better { color: var(--accent); background: var(--accent-bg); border: 1px solid var(--accent-edge) }
+.stat-pill.worse { color: var(--red); background: var(--red-bg); border: 1px solid var(--red-edge) }
+.stat-pill.equivalent { color: var(--warning); background: var(--warning-bg); border: 1px solid var(--warning-edge) }
+.stat-pill.ns { color: var(--muted); background: var(--control); border: 1px solid var(--edge) }
+.stats-opts { padding: 12px 16px; margin-bottom: 15px; gap: 12px 20px }
+.rope-input {
+  width: 84px; padding: 5px 8px; border: 1px solid var(--control-edge); border-radius: 6px;
+  background: var(--inset); color: var(--text); font: 12.5px var(--mono); cursor: text;
+}
+.forest { padding: 14px 18px 10px; margin-bottom: 16px }
+.forest-head { justify-content: space-between; margin-bottom: 8px }
+.forest-head h3 { font: 13.5px var(--mono); margin-bottom: 2px }
+.forest-scroll { overflow-x: auto }
+.forest svg { display: block; width: 100%; min-width: 560px; max-width: 820px; height: auto }
+.forest-row { cursor: pointer }
+.forest-row:hover rect { fill: var(--row-hover) }
+.forest-label { fill: var(--text); font: 12px var(--mono) }
+.forest-val { font: 11.5px var(--mono) }
+.forest-tick { fill: var(--muted); font: 10.5px var(--mono) }
+.arm-cell { gap: 8px; flex-wrap: nowrap }
+.ref-pick { opacity: 0; font-size: 11px; padding: 1px 6px; min-height: 22px }
+.result:hover .ref-pick, .ref-pick:focus-visible { opacity: 1 }
+.result.is-ref { background: color-mix(in srgb, var(--inset) 55%, transparent) }
+.n-tag { color: var(--muted); font-size: 11px }
+.breakdown-wrap { display: grid; gap: 14px; padding-block: 6px }
+.diag-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)) }
+.diag-card {
+  padding: 12px 14px; border: 1px solid var(--edge); border-radius: 8px; background: var(--panel);
+  display: grid; gap: 7px; white-space: normal;
+}
+.diag-items { display: grid; gap: 5px; font-size: 12.5px; color: var(--muted) }
+.diag-items b { color: var(--text) }
+.var-bar { display: flex; height: 7px; border-radius: 6px; overflow: hidden; background: var(--edge); gap: 1px; margin-top: 2px }
+.var-bar i:first-child { background: var(--accent) }
+.var-bar i:last-child { background: var(--warning) }
+.warn-text { color: var(--warning); font-size: 12px }
+.dev-evals { padding: 11px 16px; margin-bottom: 16px; gap: 10px }
+@media (max-width: 760px) {
+  .ref-pick { opacity: 1 }
+}

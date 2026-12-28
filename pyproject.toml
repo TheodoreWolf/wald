@@ -3,7 +3,7 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "wald"
+name = "wald-ml"
 version = "0.1.0"
 description = "Lightweight, self-hosted experiment tracker with controlled sweeps and hardware profiling."
 readme = "README.md"
@@ -25,7 +25,9 @@ dependencies = [
 [project.optional-dependencies]
 server = [
     "fastapi>=0.115",
+    "numpy>=1.26",
     "pydantic>=2",
+    "scipy>=1.13",
     "uvicorn[standard]>=0.32",
     "zstandard>=0.23",
 ]

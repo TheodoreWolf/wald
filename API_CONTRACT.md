@@ -58,6 +58,7 @@ Mounts **only** `/api/v1/ingest/*` and `/api/v1/agent/*`. Every route requires `
       "stream_id": "att_....child.1234",
       "events": [
         {"type": "metrics", "step": 10, "wall_time": 1735410000.12, "wal_offset": 128, "values": {"train/loss": 0.42}},
+        {"type": "eval_samples", "key": "eval/gsm8k", "step": 10, "wall_time": 1735410000.12, "wal_offset": 180, "n": 4, "mean": 0.75, "std": 0.5, "is_binary": true, "k": 3, "paired_items": true, "scores": [1, 0, 1, 1], "item_ids": ["q0", "q1", "q2", "q3"]},
         {"type": "summary", "wal_offset": 210, "values": {"eval/return": 15.2}},
         {"type": "status", "status": "completed", "exit_code": 0, "stderr_tail": null, "wall_time": 1735410100.0, "wal_offset": 320},
         {"type": "provenance", "wal_offset": 440, "data": {"git_sha": "abc123", "git_dirty": false, "host": "n01"}}
@@ -96,13 +97,15 @@ Mounts `/api/v1/*` read/manage endpoints plus the static SPA at `/`. Does **not*
 - `GET /api/v1/experiments/{experiment_id}` -> full experiment spec (including `hypothesis` and `hypothesis_status`), provenance, progress counts, best metric, arms, trials, attempts
 - `PATCH /api/v1/experiments/{experiment_id}` -> `{"hypothesis": "...|null", "hypothesis_status": "validated"|"inconclusive"|"false"|null}` (partial update; omitted fields are unchanged, explicit `null` clears)
 - `GET /api/v1/experiments/{experiment_id}/metrics`
-  - Query params: `keys` (CSV), `group` (`experiment` | `system` | `all`), `x_axis` (`step` | `wall_time`; `wall_time` is returned as elapsed seconds relative to each attempt's start time so sequential seeds overlay and aggregate cleanly), `aggregate` (`none` | `mean_std` | `median_iqr`), `max_points` (int, default `800`), `ema` (float `[0, 1)`, default `0.0`), `include_failed` (bool, default `false`)
-  - Returns `{"experiment_id", "x_axis", "aggregate", "metric_keys": [...], "series": {metric_key: [{id, arm_id, attempt_id, seed, label, is_baseline, oat_factor, n_seeds, x, y, y_low, y_high}]}}`
-- `GET /api/v1/experiments/{experiment_id}/results` -> arm-level results table with varying kwargs, aggregated metrics across seeds, and per-trial/attempt breakdown
-- `GET /api/v1/experiments/{experiment_id}/results.csv` -> CSV download of results table
+  - Query params: `keys` (CSV), `group` (`experiment` | `system` | `all`), `x_axis` (`step` | `wall_time`; `wall_time` is returned as elapsed seconds relative to each attempt's start time so sequential seeds overlay and aggregate cleanly), `aggregate` (`none` | `mean_ci` | `iqm_ci` | `mean_std` | `median_iqr`), `ci_level` (float `[0.5, 1.0)`, default `0.95`), `reference_arm_id` (optional arm ID to compute $\Delta(t) = \text{Arm}(t) - \text{Ref}(t)$ with paired/Welch $t$-CI), `paired` (bool, default `true`), `max_points` (int, default `800`), `ema` (float `[0, 1)`, default `0.0`), `include_failed` (bool, default `false`)
+  - Returns `{"experiment_id", "x_axis", "aggregate", "ci_level", "reference_arm_id", "metric_keys": [...], "series": {metric_key: [{id, arm_id, attempt_id, seed, label, is_baseline, oat_factor, n_seeds, n_at_x, paired, x, y, y_low, y_high}]}}`
+- `GET /api/v1/experiments/{experiment_id}/results`
+  - Query params: `reference` (arm ID or `"none"`; defaults to baseline arm when `is_baseline` exists, otherwise `null`), `paired` (bool, default `true`), `test` (`t` | `bootstrap` | `permutation`, default `t`), `correction` (`holm` | `bh` | `none`, default `holm`), `ci_level` (float `[0.5, 1.0)`, default `0.95`), `reduction` (`last` | `tail_mean`, default `last`), `rope` (optional non-negative float), `scope` (`auto` | `seeds` | `eval` | `hierarchical`, default `auto`)
+  - Returns arm-level CIs (Student-$t$, IQM bootstrap, Wilson/eval CIs, Seed vs. Eval variance decomposition), pairwise comparisons vs. reference ($\Delta$, CI, $p$, $q$, $P(\text{imp})$, MDE, estimated seeds for 80% power, verdict), headline summary, and per-trial/attempt breakdown
+- `GET /api/v1/experiments/{experiment_id}/results.csv` -> CSV download of results table (accepts the same query params as `/results`)
 - `GET /api/v1/experiments/{experiment_id}/export` -> clean long/tidy metric records (`{"experiment_id", "project", "name", "varying_keys", "rows": [...]}`) for Python read client
 - `GET /api/v1/dev` -> query params `project`, `status`, `include_expired` (default `false`); returns `{"dev_runs": [...]}`
-- `GET /api/v1/dev/{dev_run_id}` -> single dev run detail + `metric_keys`
+- `GET /api/v1/dev/{dev_run_id}` -> single dev run detail + `metric_keys` + `eval_stats` (Wilson / $t$ CIs when `wald.log_eval` was called)
 - `GET /api/v1/dev/{dev_run_id}/metrics` -> query params `keys`, `group`, `x_axis`, `max_points`, `ema`; returns same `series` shape
 - `PATCH /api/v1/dev/{dev_run_id}` -> `{"pinned": true|false, "name": "..."}`
 - `DELETE /api/v1/dev/{dev_run_id}` -> deletes single dev run + chunks

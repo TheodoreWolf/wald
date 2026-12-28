@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { api } from '../api/client'
 import { refresh } from '../api/live'
-import type { ExperimentSummary, HypothesisStatus } from '../api/types'
+import type { ExperimentSummary, HypothesisStatus, ResultsHeadline } from '../api/types'
+import { number } from '../format'
 import { Icon, type SymbolName } from './Icon'
 
 export const HYPOTHESIS_STATUSES: readonly HypothesisStatus[] = ['validated', 'inconclusive', 'false']
@@ -182,7 +183,7 @@ export function HypothesisMenu({ exp }: { exp: ExperimentSummary }) {
   )
 }
 
-export function HypothesisBanner({ exp }: { exp: ExperimentSummary }) {
+export function HypothesisBanner({ exp, headline }: { exp: ExperimentSummary; headline?: ResultsHeadline | null }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(exp.hypothesis ?? '')
   const [busy, setBusy] = useState(false)
@@ -269,6 +270,31 @@ export function HypothesisBanner({ exp }: { exp: ExperimentSummary }) {
           <p className="hypothesis-statement missing">
             No hypothesis statement yet. Add one here or set <code>hypothesis:</code> in the experiment YAML.
           </p>
+        )}
+        {headline && headline.reference_label && (
+          <div className="row hypothesis-stat-readout">
+            <code>{headline.metric} vs {headline.reference_label}:</code>
+            {headline.better > 0 && <span className="stat-pill better">▲ {headline.better} better</span>}
+            {headline.worse > 0 && <span className="stat-pill worse">▼ {headline.worse} worse</span>}
+            {headline.ns > 0 && <span className="stat-pill ns">~ {headline.ns} ns</span>}
+            {headline.underpowered > 0 && <span className="stat-pill ns">{headline.underpowered} underpowered</span>}
+            {headline.best_significant && (
+              <small>
+                Best: <b>{headline.best_significant.label}</b>{' '}
+                ({headline.best_significant.delta > 0 ? '+' : ''}{number(headline.best_significant.delta)}
+                {headline.best_significant.ci_low != null && headline.best_significant.ci_high != null &&
+                  ` [${number(headline.best_significant.ci_low)}, ${number(headline.best_significant.ci_high)}]`}
+                {headline.best_significant.q_value != null &&
+                  `, q=${headline.best_significant.q_value < 0.001 ? '<0.001' : number(headline.best_significant.q_value)}`})
+              </small>
+            )}
+            {headline.interim && <span className="warn-pill">Interim</span>}
+            {headline.any_variance_floor_warning && (
+              <span className="warn-pill" title="Between-seed variance is smaller than expected from eval-item noise alone">
+                Seed variance below eval noise floor
+              </span>
+            )}
+          </div>
         )}
       </div>
       <HypothesisMenu exp={exp} />

@@ -10,6 +10,7 @@ from wald.client import (
     flush,
     flush_and_close,
     log,
+    log_eval,
     log_summary,
     section,
 )
@@ -35,7 +36,7 @@ from wald.types import (
     SweepSpec,
 )
 
-__version__ = _version("wald")
+__version__ = _version("wald-ml")
 
 __all__ = [
     "__version__",
@@ -61,6 +62,7 @@ __all__ = [
     "generate_arms",
     "load_experiment_yaml",
     "log",
+    "log_eval",
     "log_summary",
     "parse_experiment_yaml",
     "section",
