@@ -198,7 +198,7 @@ def test_transport_gzip_auth_retry_and_close(tmp_path, server):
     server.failures = 1
     server.release.clear()
     transport = BatchTransport(
-        "att_1", "attempt", path, server.url + "/", key, flush_interval=60, max_batch_size=2
+        "run_1", "run", path, server.url + "/", key, flush_interval=60, max_batch_size=2
     )
     events = [{"type": "metrics", "step": i, "values": {"loss": i}} for i in range(5)]
     try:
@@ -221,8 +221,8 @@ def test_transport_gzip_auth_retry_and_close(tmp_path, server):
         assert url == "/api/v1/ingest/batch"
         assert headers["Authorization"] == f"Bearer {key}"
         assert headers["Content-Encoding"] == "gzip"
-        assert payload["run_id"] == "att_1"
-        assert payload["run_kind"] == "attempt"
+        assert payload["run_id"] == "run_1"
+        assert payload["run_kind"] == "run"
         assert payload["stream_id"] == transport.stream_id
         assert payload["stream_id"].startswith(f"{path.stem}-")
         assert 1 <= len(payload["events"]) <= 2
@@ -230,7 +230,7 @@ def test_transport_gzip_auth_retry_and_close(tmp_path, server):
 
 def test_replay_acknowledges_skipped_offsets(tmp_path, server):
     path = tmp_path / "child.wal.jsonl"
-    transport = BatchTransport("att", "attempt", path, server.url, flush_interval=60)
+    transport = BatchTransport("run", "run", path, server.url, flush_interval=60)
     events = [{"name": "θ"}, {"n": 2}]
     offsets = []
     for event in events:
@@ -247,7 +247,7 @@ def test_replay_acknowledges_skipped_offsets(tmp_path, server):
     # Simulate a committed batch whose local acknowledgement was lost.
     transport.wal.cursor_path.unlink()
     server.skipped = len(events)
-    replay = BatchTransport("att", "attempt", path, server.url)
+    replay = BatchTransport("run", "run", path, server.url)
     assert replay.close(timeout=2)
     assert replay.wal.cursor == offsets[-1]
     assert [req[2] for req in server.requests] == [payload, payload]
@@ -289,7 +289,7 @@ def test_transport_local_only(tmp_path, monkeypatch, server):
     for name, url in (("local", None), ("offline", server.url)):
         if name == "offline":
             monkeypatch.setenv("WALD_MODE", "offline")
-        transport = BatchTransport("id", "attempt", tmp_path / name, url)
+        transport = BatchTransport("id", "run", tmp_path / name, url)
         transport.record({"n": 1})
         assert transport.flush(0)
         assert transport.close(0)
@@ -331,7 +331,7 @@ def test_checkpoint_precedes_bounded_flush_during_outage(tmp_path, server):
     original = signal.signal(signal.SIGTERM, checkpoint)
     server.release.clear()
     try:
-        transport = BatchTransport("id", "attempt", tmp_path / "sig", server.url, flush_interval=60)
+        transport = BatchTransport("id", "run", tmp_path / "sig", server.url, flush_interval=60)
         try:
             transport.record({"n": 1})
             start = time.monotonic()
@@ -353,7 +353,7 @@ def test_checkpoint_precedes_bounded_flush_during_outage(tmp_path, server):
 def test_default_signal_exits_after_flush(tmp_path, server):
     original = signal.signal(signal.SIGTERM, signal.SIG_DFL)
     try:
-        transport = BatchTransport("id", "attempt", tmp_path / "sig", server.url, flush_interval=60)
+        transport = BatchTransport("id", "run", tmp_path / "sig", server.url, flush_interval=60)
         try:
             transport.record({"n": 1})
             with pytest.raises(SystemExit) as error:
@@ -376,7 +376,7 @@ def test_ambient_requires_a_run():
 def test_injected_run_and_nested_dev(monkeypatch, tmp_path, server):
     path = tmp_path / "child.wal.jsonl"
     monkeypatch.setenv("WALD_RUN_ID", "att_7")
-    monkeypatch.setenv("WALD_RUN_KIND", "attempt")
+    monkeypatch.setenv("WALD_RUN_KIND", "run")
     monkeypatch.setenv("WALD_WAL_PATH", str(path))
     monkeypatch.setenv("WALD_SERVER_URL", server.url)
     monkeypatch.setenv("WALD_MODE", "dev")
@@ -400,8 +400,8 @@ def test_injected_run_and_nested_dev(monkeypatch, tmp_path, server):
 
 
 def test_shared_injected_wal_isolates_processes(monkeypatch, tmp_path, server):
-    path = tmp_path / "att_1.child.wal.jsonl"
-    monkeypatch.setenv("WALD_RUN_ID", "att_1")
+    path = tmp_path / "run_1.child.wal.jsonl"
+    monkeypatch.setenv("WALD_RUN_ID", "run_1")
     monkeypatch.setenv("WALD_WAL_PATH", str(path))
     monkeypatch.setenv("WALD_INGEST_URL", server.url)
     wald.log({"rank": 0})
@@ -412,7 +412,7 @@ def test_shared_injected_wal_isolates_processes(monkeypatch, tmp_path, server):
         text=True,
         timeout=15,
     )
-    sibling = tmp_path / f"att_1.child.p{int(child.stdout)}.wal.jsonl"
+    sibling = tmp_path / f"run_1.child.p{int(child.stdout)}.wal.jsonl"
     wald.flush_and_close()
     assert sorted(e["values"]["rank"] for e in server.accepted) == [0, 1]
     stream_ids = {req[2]["stream_id"] for req in server.requests}
@@ -420,12 +420,12 @@ def test_shared_injected_wal_isolates_processes(monkeypatch, tmp_path, server):
     for rank, wal_path in enumerate((path, sibling)):
         assert [e["values"] for e in read_events(wal_path)] == [{"rank": rank}]
         meta = json.loads(Path(f"{wal_path}.meta.json").read_text())
-        assert meta["run_id"] == "att_1"
-        assert meta["run_kind"] == "attempt"
+        assert meta["run_id"] == "run_1"
+        assert meta["run_kind"] == "run"
         assert meta["registered"] is True
         assert meta["stream_id"].startswith(f"{wal_path.stem}-")
         assert meta["stream_id"] in stream_ids
-        replay = BatchTransport("att_1", "attempt", wal_path, server.url)
+        replay = BatchTransport("run_1", "run", wal_path, server.url)
         assert replay.stream_id == meta["stream_id"]
         assert replay.wal.cursor == wal_path.stat().st_size
         assert replay.close()
@@ -692,7 +692,7 @@ def test_read_queries(monkeypatch, server):
         "/api/v1/projects/a%20b": {"name": "a b"},
         "/api/v1/dev": {"dev_runs": [{"id": "d"}]},
         "/api/v1/experiments/exp": {"id": "exp"},
-        "/api/v1/experiments/exp/results": {"arms": []},
+        "/api/v1/experiments/exp/results": {"rows": []},
         "/api/v1/experiments/exp/metrics": {"series": {}},
     }
     client = wald.Client()
@@ -703,7 +703,7 @@ def test_read_queries(monkeypatch, server):
     exp = client.experiment("exp")
     assert isinstance(exp, wald.ExperimentClient)
     assert exp.info() == {"id": "exp"}
-    assert exp.results() == {"arms": []}
+    assert exp.results() == {"rows": []}
     assert exp.metrics(["train/loss", "acc"], "all", "wall_time", "mean_std", 120, 0.5) == {
         "series": {}
     }
@@ -792,13 +792,13 @@ def test_unstepped_section_tracks_explicit_log_steps(monkeypatch):
 def test_distinct_hosts_get_distinct_stream_ids_and_reopen_reuses(tmp_path):
     w1 = tmp_path / "host1" / "att_9.child.wal.jsonl"
     w2 = tmp_path / "host2" / "att_9.child.wal.jsonl"
-    t1 = BatchTransport("att_9", "attempt", w1, None)
-    t2 = BatchTransport("att_9", "attempt", w2, None)
+    t1 = BatchTransport("run_9", "run", w1, None)
+    t2 = BatchTransport("run_9", "run", w2, None)
     sid1, sid2 = t1.stream_id, t2.stream_id
     t1.close()
     t2.close()
     assert sid1 != sid2
-    reopened = BatchTransport("att_9", "attempt", w1, None)
+    reopened = BatchTransport("run_9", "run", w1, None)
     assert reopened.stream_id == sid1
     reopened.close()
 

@@ -1,10 +1,12 @@
-import { Fragment, useMemo, useState } from 'react'
+import { Fragment, useCallback, useMemo, useState } from 'react'
 import { api } from '../api/client'
-import { useResource } from '../api/live'
+import { refresh, useResource } from '../api/live'
 import type {
-  ArmComparison,
   Experiment,
+  MethodComparison,
+  MethodDrift,
   MetricStats,
+  ResultRun,
   Results,
   ResultsQuery,
   StatCorrection,
@@ -15,12 +17,14 @@ import type {
 } from '../api/types'
 import { Badge, Empty, Load, Objective, Progress, Properties, Tabs, Title } from '../components/Common'
 import { Charts } from '../components/Charts'
+import { ContextMenu, type ContextMenuState, type MenuAction } from '../components/ContextMenu'
 import { ForestPlot } from '../components/ForestPlot'
 import { HypothesisBanner } from '../components/Hypothesis'
 import { Icon } from '../components/Icon'
+import { AttachMethodDialog, DriftBadge, DriftDialog } from '../components/MethodDialogs'
 import { useColorAt } from '../appearance'
 import { display, number } from '../format'
-import { Link, projectPath } from '../router'
+import { experimentPath, Link, navigate, projectPath } from '../router'
 
 type Result = Results['rows'][number]
 type Estimator = 'mean' | 'iqm' | 'median'
@@ -53,7 +57,6 @@ function estimateParts(stat: MetricStats | undefined, estimator: Estimator, scop
   if (estimator === 'median') {
     return { value: stat.median, lo: stat.q25, hi: stat.q75 }
   }
-  // Mean CI — respect scope when eval_samples exist
   if (scope === 'eval' && stat.eval?.ci_low != null) {
     return {
       value: stat.eval.mean,
@@ -89,7 +92,7 @@ const VERDICT_META: Record<StatVerdict, { label: string; cls: string }> = {
   underpowered: { label: 'n<2', cls: 'ns' },
 }
 
-function VerdictPill({ cmp }: { cmp: ArmComparison }) {
+function VerdictPill({ cmp }: { cmp: MethodComparison }) {
   const meta = VERDICT_META[cmp.verdict]
   const tip = [
     `Test: ${cmp.test_used}`,
@@ -114,9 +117,9 @@ function formatTableExport(
   focusMetric: string | undefined,
   scope: StatScope,
 ): string {
-  const { varying_keys, rows, reference_arm_id } = results
+  const { varying_keys, rows, reference_method_id } = results
   const keys = focusMetric ? [focusMetric] : results.metric_keys
-  const hasRef = Boolean(reference_arm_id && focusMetric)
+  const hasRef = Boolean(reference_method_id && focusMetric)
   const esc = (s: string) => s
     .replaceAll('_', '\\_')
     .replaceAll('%', '\\%')
@@ -125,11 +128,11 @@ function formatTableExport(
     .replaceAll('Δ', '$\\Delta$')
     .replaceAll('—', '--')
 
-  const headers = ['Arm', ...varying_keys, ...keys]
+  const headers = ['Method', ...varying_keys, ...keys]
   if (hasRef) headers.push('Δ vs Ref [CI]', 'q', 'Verdict')
 
-  const body = rows.map(row => {
-    const label = row.label + (row.arm_id === reference_arm_id ? ' (ref)' : '')
+  const body = rows.filter(r => !r.all_runs_archived).map(row => {
+    const label = row.label + (row.method_id === reference_method_id ? ' (ref)' : '')
     const cells = [
       fmt === 'latex' ? esc(label) : label,
       ...varying_keys.map(k => {
@@ -146,7 +149,7 @@ function formatTableExport(
       cells.push(bold ? (fmt === 'markdown' ? `**${clean}**` : `\\textbf{${clean}}`) : clean)
     }
     if (hasRef && focusMetric) {
-      if (row.arm_id === reference_arm_id) {
+      if (row.method_id === reference_method_id) {
         const dash = fmt === 'latex' ? '--' : '—'
         cells.push(dash, dash, 'ref')
       } else {
@@ -184,7 +187,17 @@ function formatTableExport(
   ].join('\n')
 }
 
-function Breakdown({ row, target, reduction }: { row: Result; target?: string; reduction: StatReduction }) {
+function Breakdown({
+  row,
+  target,
+  reduction,
+  onRunMenu,
+}: {
+  row: Result
+  target?: string
+  reduction: StatReduction
+  onRunMenu: (run: ResultRun, x: number, y: number) => void
+}) {
   const stat = target ? row.metrics[target] : undefined
   const cmp = target ? row.comparisons?.[target] : undefined
   const ev = stat?.eval
@@ -201,7 +214,7 @@ function Breakdown({ row, target, reduction }: { row: Result; target?: string; r
                 <span>MDE (80% power): <b>±{number(cmp.mde)}</b></span>
               )}
               {cmp.seeds_for_80pct_power != null && (
-                <span>Est. seeds for observed Δ: <b>~{cmp.seeds_for_80pct_power}</b>/arm</span>
+                <span>Est. seeds for observed Δ: <b>~{cmp.seeds_for_80pct_power}</b>/method</span>
               )}
               {cmp.paired_wins != null && cmp.paired_n > 0 && (
                 <span>Paired seed wins: <b>{cmp.paired_wins}/{cmp.paired_n}</b></span>
@@ -255,20 +268,58 @@ function Breakdown({ row, target, reduction }: { row: Result; target?: string; r
     )}
     <table className="breakdown">
       <thead><tr>
-        {['Seed', 'Attempt', 'Status', 'Exit code', (target || 'Objective') + (reduction === 'tail_mean' ? ' (tail 10%)' : '')].map((name, i) => <th key={i}>{name}</th>)}
+        <th>Seed</th>
+        <th>Run</th>
+        <th>Status</th>
+        <th>Exit code</th>
+        <th>{(target || 'Objective') + (reduction === 'tail_mean' ? ' (tail 10%)' : '')}</th>
+        <th />
       </tr></thead>
-      <tbody>{row.trials.flatMap(trial => {
-        const attempts = trial.attempts.length ? trial.attempts : [null]
-        return attempts.map(a => {
-          const latest = a?.id === trial.latest_attempt_id
-          const reduced = latest && target ? trial.reduced_values?.[target] : undefined
-          const value = reduced ?? (latest ? trial.objective_value : null) ?? (target && a ? a.summary[target] : undefined)
-          return <tr key={a?.id || trial.id}>
-            <td>{trial.seed}</td><td>{a ? '#' + a.attempt_number : '—'}</td>
-            <td><Badge status={a?.status ?? trial.status} /></td>
-            <td>{a?.exit_code ?? '—'}</td><td>{typeof value === 'number' ? number(value) : '—'}</td>
+      <tbody>{row.runs.map(run => {
+        const reduced = target ? run.reduced_values?.[target] : undefined
+        const value = reduced ?? run.objective_value ?? (target ? run.summary[target] : undefined)
+        return (
+          <tr
+            key={run.id}
+            className={'run-breakdown-row' + (run.archived ? ' is-archived' : '')}
+            onContextMenu={e => {
+              e.preventDefault()
+              e.stopPropagation()
+              onRunMenu(run, e.clientX, e.clientY)
+            }}
+          >
+            <td>
+              {run.seed}
+              {run.seed_batch > 0 && <span className="tag" style={{ marginLeft: 6 }}>+top-up</span>}
+            </td>
+            <td>
+              <code>{run.run_index != null ? `#${run.run_index}` : run.id.slice(0, 10)}</code>
+              {run.retry_number > 1 && <small> · retry #{run.retry_number}</small>}
+              {run.provenance?.git_sha && <small> · {run.provenance.git_sha.slice(0, 7)}</small>}
+              {run.provenance?.gpu_model && <small> · {run.provenance.gpu_model}</small>}
+            </td>
+            <td>
+              <Badge status={run.status} />
+              {run.archived && <span className="tag" style={{ marginLeft: 6 }}>archived</span>}
+            </td>
+            <td>{run.exit_code ?? '—'}</td>
+            <td>{typeof value === 'number' ? number(value) : '—'}</td>
+            <td className="row-action-cell">
+              <button
+                type="button"
+                className="ghost-btn row-more"
+                aria-label={`Actions for seed ${run.seed}`}
+                onClick={e => {
+                  e.stopPropagation()
+                  const rect = e.currentTarget.getBoundingClientRect()
+                  onRunMenu(run, rect.right, rect.bottom + 4)
+                }}
+              >
+                <Icon name="more" size={14} />
+              </button>
+            </td>
           </tr>
-        })
+        )
       })}</tbody>
     </table>
   </div>
@@ -285,10 +336,16 @@ function ResultsTable({ exp }: { exp: Experiment }) {
   const [correction, setCorrection] = useState<StatCorrection>('holm')
   const [ciLevel, setCiLevel] = useState(0.95)
   const [ropeInput, setRopeInput] = useState('')
+  const [includeArchived, setIncludeArchived] = useState(false)
   const [showOpts, setShowOpts] = useState(false)
   const [focusMetricState, setFocusMetric] = useState('')
   const [expanded, setExpanded] = useState(new Set<string>())
   const [copied, setCopied] = useState<'md' | 'tex' | null>(null)
+  const [menu, setMenu] = useState<ContextMenuState | null>(null)
+  const [driftTarget, setDriftTarget] = useState<{ methodId: string; label: string; drift: MethodDrift } | null>(null)
+  const [attachOpen, setAttachOpen] = useState(false)
+  const [actionError, setActionError] = useState('')
+  const [syncingId, setSyncingId] = useState<string | null>(null)
 
   const parsedRope = ropeInput.trim() === '' ? undefined : Number(ropeInput)
   const rope = parsedRope != null && Number.isFinite(parsedRope) && parsedRope >= 0 ? parsedRope : undefined
@@ -302,15 +359,105 @@ function ResultsTable({ exp }: { exp: Experiment }) {
     reduction,
     rope,
     scope,
-  }), [reference, paired, test, correction, ciLevel, reduction, rope, scope])
+    include_archived: includeArchived || undefined,
+  }), [reference, paired, test, correction, ciLevel, reduction, rope, scope, includeArchived])
 
   const resource = useResource(api.results(exp.id, query))
   const target = exp.metric?.name
+  const closeMenu = useCallback(() => setMenu(null), [])
 
   function toggle(id: string) {
     const next = new Set(expanded)
     if (!next.delete(id)) next.add(id)
     setExpanded(next)
+  }
+
+  async function runAction(fn: () => Promise<unknown>) {
+    setActionError('')
+    try {
+      await fn()
+      refresh([{ type: 'experiment_updated', experiment_id: exp.id, project: exp.project }])
+    } catch (err) {
+      setActionError(String(err instanceof Error ? err.message : err))
+    }
+  }
+
+  async function pullSeeds(methodId: string) {
+    setSyncingId(methodId)
+    await runAction(() => api.syncMethodSeeds(exp.id, methodId))
+    setSyncingId(null)
+  }
+
+  function openMethodMenu(row: Result, isRef: boolean, x: number, y: number) {
+    const actions: MenuAction[] = []
+    if (!row.all_runs_archived) {
+      actions.push({
+        id: 'ref',
+        label: isRef ? 'Clear reference' : 'Set as reference',
+        icon: 'pin',
+        onSelect: () => setReference(isRef ? 'none' : row.method_id),
+      })
+    }
+    if (row.drift.has_warning || row.drift.diffs.length > 0) {
+      actions.push({
+        id: 'drift',
+        label: 'Inspect drift / diff',
+        icon: 'alert',
+        tone: row.drift.reviewed ? 'default' : 'warning',
+        onSelect: () => setDriftTarget({ methodId: row.method_id, label: row.label, drift: row.drift }),
+      })
+    }
+    if (row.available_new_seeds.length > 0) {
+      const n = row.available_new_seeds.length
+      actions.push({
+        id: 'pull-seeds',
+        label: `Pull +${n} new seed${n === 1 ? '' : 's'}`,
+        icon: 'plus',
+        tone: 'accent',
+        onSelect: () => void pullSeeds(row.method_id),
+      })
+    }
+    if (row.active_run_count > 0) {
+      actions.push({
+        id: 'archive-runs',
+        label: `Archive runs (${row.active_run_count})`,
+        icon: 'archive',
+        tone: 'warning',
+        dividerBefore: actions.length > 0,
+        onSelect: () => void runAction(() => api.archiveMethodRuns(row.method_id, { archived: true, experiment_id: exp.id })),
+      })
+    }
+    if (row.archived_run_count > 0) {
+      actions.push({
+        id: 'restore-runs',
+        label: `Restore archived runs (${row.archived_run_count})`,
+        icon: 'refresh',
+        tone: 'accent',
+        dividerBefore: row.active_run_count === 0 && actions.length > 0,
+        onSelect: () => void runAction(() => api.archiveMethodRuns(row.method_id, { archived: false, experiment_id: exp.id })),
+      })
+    }
+    setMenu({ x, y, title: row.label, items: actions })
+  }
+
+  function openRunMenu(run: ResultRun, x: number, y: number) {
+    const actions: MenuAction[] = [
+      {
+        id: 'curves',
+        label: 'View run in curves',
+        icon: 'curves',
+        onSelect: () => navigate(experimentPath(exp.id) + '?tab=curves&run=' + encodeURIComponent(run.id)),
+      },
+      {
+        id: 'archive',
+        label: run.archived ? 'Restore run' : 'Archive run',
+        icon: run.archived ? 'refresh' : 'archive',
+        tone: run.archived ? 'accent' : 'warning',
+        dividerBefore: true,
+        onSelect: () => void runAction(() => api.archiveRun(run.id, !run.archived)),
+      },
+    ]
+    setMenu({ x, y, title: `Seed ${run.seed}`, items: actions })
   }
 
   async function copyTable(data: Results, fmt: 'markdown' | 'latex', metricKey: string | undefined) {
@@ -325,17 +472,18 @@ function ResultsTable({ exp }: { exp: Experiment }) {
   }
 
   const pct = Math.round(ciLevel * 100)
+  const totalArchived = resource.data?.archived_run_count ?? exp.archived_run_count
 
   return <>
     <div className="row list-controls">
       <label>Reference<select
-        value={reference ?? (resource.data?.reference_arm_id ?? 'none')}
+        value={reference ?? (resource.data?.reference_method_id ?? 'none')}
         onChange={e => setReference(e.target.value)}
       >
         <option value="none">None (CIs only)</option>
-        {exp.arms.map((arm, idx) => (
-          <option key={arm.id} value={arm.id}>
-            {arm.is_baseline ? 'Baseline' : `#${idx + 1} · ${arm.label}`}
+        {exp.methods.filter(m => !m.all_runs_archived).map((method, idx) => (
+          <option key={method.id} value={method.id}>
+            {method.is_baseline ? 'Baseline' : `#${idx + 1} · ${method.label}`}
           </option>
         ))}
       </select></label>
@@ -359,7 +507,21 @@ function ResultsTable({ exp }: { exp: Experiment }) {
       <button aria-expanded={showOpts} onClick={() => setShowOpts(!showOpts)}>
         <Icon name="settings" size={14} />Stats
       </button>
+      {totalArchived > 0 && (
+        <button
+          type="button"
+          className="filter-pill"
+          aria-pressed={includeArchived}
+          onClick={() => setIncludeArchived(v => !v)}
+        >
+          <Icon name="archive" size={13} />
+          Archived <small>{totalArchived}</small>
+        </button>
+      )}
       <div className="row">
+        <button type="button" onClick={() => setAttachOpen(true)}>
+          <Icon name="plus" size={14} />Attach method
+        </button>
         {resource.data && (
           <>
             <button onClick={() => void copyTable(resource.data!, 'markdown', focusMetricState || target || resource.data!.metric_keys[0])}>
@@ -373,6 +535,7 @@ function ResultsTable({ exp }: { exp: Experiment }) {
         <a className="button" href={api.csv(exp.id, query)} download><Icon name="download" />CSV</a>
       </div>
     </div>
+    {actionError && <div className="error" role="alert">{actionError}</div>}
     {showOpts && (
       <div className="panel stats-opts row">
         <label><input type="checkbox" checked={paired} onChange={e => setPaired(e.target.checked)} />Paired seeds</label>
@@ -405,9 +568,9 @@ function ResultsTable({ exp }: { exp: Experiment }) {
       </div>
     )}
     <Load resource={resource}>{data => {
-      const { rows, varying_keys, metric_keys, reference_arm_id } = data
+      const { rows, varying_keys, metric_keys, reference_method_id } = data
       const focusMetric = focusMetricState || (target && metric_keys.includes(target) ? target : metric_keys[0])
-      const refRow = reference_arm_id ? rows.find(r => r.arm_id === reference_arm_id) : undefined
+      const refRow = reference_method_id ? rows.find(r => r.method_id === reference_method_id) : undefined
       const showCmp = Boolean(refRow && focusMetric)
       const colSpan = 1 + varying_keys.length + metric_keys.length + (showCmp ? 4 : 0)
       return <>
@@ -428,13 +591,13 @@ function ResultsTable({ exp }: { exp: Experiment }) {
               correction={data.params.correction}
               rope={data.params.rope}
               colorAt={colorAt}
-              onSelect={armId => toggle(armId)}
+              onSelect={methodId => toggle(methodId)}
             />
           </>
         )}
         <div className="panel results"><table>
           <thead><tr>
-            <th>Arm</th>
+            <th>Method</th>
             {varying_keys.map(k => <th key={k}>{k}</th>)}
             {metric_keys.map(k => (
               <th key={k}>{k} {k === target && (exp.metric?.goal === 'minimize' ? '↓' : '↑')}</th>
@@ -447,29 +610,83 @@ function ResultsTable({ exp }: { exp: Experiment }) {
             </>}
           </tr></thead>
           <tbody>{rows.map((row, i) => {
-            const open = expanded.has(row.arm_id)
-            const isRef = row.arm_id === reference_arm_id
+            const open = expanded.has(row.method_id)
+            const isRef = row.method_id === reference_method_id
             const cmp = focusMetric ? row.comparisons?.[focusMetric] : undefined
-            return <Fragment key={row.arm_id}>
-              <tr className={'result' + (isRef ? ' is-ref' : '')} onClick={() => toggle(row.arm_id)}>
+            return <Fragment key={row.method_id}>
+              <tr
+                className={'result' + (isRef ? ' is-ref' : '') + (row.all_runs_archived ? ' is-archived' : '')}
+                onClick={() => toggle(row.method_id)}
+                onContextMenu={e => {
+                  e.preventDefault()
+                  openMethodMenu(row, isRef, e.clientX, e.clientY)
+                }}
+              >
                 <td>
                   <div className="row arm-cell">
                     <button aria-expanded={open}><Icon name="chevron" /><i style={{ backgroundColor: colorAt(i) }} />
-                      {row.is_baseline ? 'Baseline' : '#' + (i + 1)}
+                      {row.is_baseline ? 'Baseline' : (row.label || '#' + (i + 1))}
                     </button>
-                    {isRef ? <span className="tag">ref</span> : (
+                    {isRef && <span className="tag">ref</span>}
+                    {row.all_runs_archived && <span className="tag">archived</span>}
+                    {row.carried_from_experiment_id && (
+                      <Link
+                        className="tag carried-tag"
+                        href={experimentPath(row.carried_from_experiment_id)}
+                        title={'Carried over from ' + (row.carried_from_experiment_name ?? row.carried_from_experiment_id)}
+                        onClick={e => e.stopPropagation()}
+                      >
+                        from {row.carried_from_experiment_name ?? row.carried_from_experiment_id.slice(0, 10)}
+                      </Link>
+                    )}
+                    <DriftBadge
+                      drift={row.drift}
+                      onClick={() => setDriftTarget({ methodId: row.method_id, label: row.label, drift: row.drift })}
+                    />
+                    {row.available_new_seeds.length > 0 && (
+                      <button
+                        type="button"
+                        className="mini primary-btn"
+                        disabled={syncingId === row.method_id}
+                        title={`Pull seeds [${row.available_new_seeds.join(', ')}] into this experiment's snapshot`}
+                        onClick={e => {
+                          e.stopPropagation()
+                          void pullSeeds(row.method_id)
+                        }}
+                      >
+                        <Icon name="plus" size={11} />
+                        {syncingId === row.method_id ? 'Pulling…' : `${row.available_new_seeds.length} seed${row.available_new_seeds.length === 1 ? '' : 's'}`}
+                      </button>
+                    )}
+                    {!isRef && !row.all_runs_archived && (
                       <button
                         type="button"
                         className="ghost-btn ref-pick"
-                        title="Compare all arms against this arm"
-                        onClick={e => { e.stopPropagation(); setReference(row.arm_id) }}
+                        title="Compare all methods against this method"
+                        onClick={e => { e.stopPropagation(); setReference(row.method_id) }}
                       >
                         Set ref
                       </button>
                     )}
+                    <button
+                      type="button"
+                      className="ghost-btn row-more"
+                      aria-label={'Actions for ' + row.label}
+                      onClick={e => {
+                        e.stopPropagation()
+                        const rect = e.currentTarget.getBoundingClientRect()
+                        openMethodMenu(row, isRef, rect.right, rect.bottom + 4)
+                      }}
+                    >
+                      <Icon name="more" size={14} />
+                    </button>
                   </div>
                 </td>
-                {varying_keys.map(k => <td key={k}>{display(row.varying_kwargs[k])}</td>)}
+                {varying_keys.map(k => (
+                  <td key={k}>
+                    {Object.hasOwn(row.varying_kwargs, k) ? display(row.varying_kwargs[k]) : <small>—</small>}
+                  </td>
+                ))}
                 {metric_keys.map(k => {
                   const stat = row.metrics[k]
                   const parts = estimateParts(stat, estimator, scope)
@@ -514,21 +731,33 @@ function ResultsTable({ exp }: { exp: Experiment }) {
                 )}
               </tr>
               {open && <tr><td className="expanded" colSpan={colSpan}>
-                <Breakdown row={row} target={focusMetric} reduction={reduction} />
+                <Breakdown row={row} target={focusMetric} reduction={reduction} onRunMenu={openRunMenu} />
               </td></tr>}
             </Fragment>
           })}</tbody>
         </table></div>
       </>
     }}</Load>
+    <ContextMenu menu={menu} onClose={closeMenu} />
+    <DriftDialog
+      open={Boolean(driftTarget)}
+      experimentId={exp.id}
+      project={exp.project}
+      methodId={driftTarget?.methodId ?? ''}
+      methodLabel={driftTarget?.label ?? ''}
+      drift={driftTarget?.drift ?? null}
+      onClose={() => setDriftTarget(null)}
+    />
+    <AttachMethodDialog open={attachOpen} experiment={exp} onClose={() => setAttachOpen(false)} />
   </>
 }
 
 function Spec({ exp }: { exp: Experiment }) {
   const [copy, setCopy] = useState('Copy')
   const fixed = Object.fromEntries(Object.entries(exp.base_kwargs).filter(([key]) => !exp.varying_keys.includes(key)))
-  const trials = new Map(exp.trials.map(t => [t.id, t]))
-  const failures = exp.attempts.filter(a => ['oom', 'failed', 'preempted'].includes(a.status))
+  const methodsById = new Map(exp.methods.map(m => [m.id, m]))
+  const failures = exp.runs.filter(r => ['oom', 'failed', 'preempted'].includes(r.status))
+  const executed = exp.runs.filter(r => r.status !== 'pending')
   async function copySpec() {
     try {
       await navigator.clipboard.writeText(exp.raw_yaml)
@@ -553,24 +782,25 @@ function Spec({ exp }: { exp: Experiment }) {
         <Properties title="Experiment provenance" values={exp.provenance} />
       </div>
     </div>
-    <h2>Failed & preempted attempts <small>{failures.length}</small></h2>
-    {failures.length ? failures.map(a => {
-      const trial = trials.get(a.trial_id)!
-      return <details className="panel failure" key={a.id}>
-        <summary><Icon name="chevron" /><Badge status={a.status} />
-          Trial {trial.trial_index} · Seed {trial.seed} · Attempt #{a.attempt_number} · Exit {a.exit_code ?? '—'}
+    <h2>Failed & preempted runs <small>{failures.length}</small></h2>
+    {failures.length ? failures.map(r => {
+      const m = methodsById.get(r.method_id)
+      return <details className="panel failure" key={r.id}>
+        <summary><Icon name="chevron" /><Badge status={r.status} />
+          {m?.label ?? r.method_id} · Seed {r.seed}{r.retry_number > 1 ? ` · Retry #${r.retry_number}` : ''} · Exit {r.exit_code ?? '—'}
         </summary>
-        <pre>{a.stderr_tail || 'No stderr captured'}</pre>
+        <pre>{r.stderr_tail || 'No stderr captured'}</pre>
       </details>
-    }) : <Empty>No failed or preempted attempts</Empty>}
-    {!!exp.attempts.length && <details className="panel attempts">
-      <summary><Icon name="chevron" />Attempt provenance <small>{exp.attempts.length}</small></summary>
-      <div className="details">{exp.attempts.map(a =>
-        <Properties key={a.id} title={'Trial ' + trials.get(a.trial_id)?.trial_index + ' · Attempt #' + a.attempt_number}
-          values={{ worker: a.worker_id, ...a.provenance }} />)}</div>
+    }) : <Empty>No failed or preempted runs</Empty>}
+    {!!executed.length && <details className="panel attempts">
+      <summary><Icon name="chevron" />Run provenance <small>{executed.length}</small></summary>
+      <div className="details">{executed.map(r =>
+        <Properties key={r.id} title={`${methodsById.get(r.method_id)?.label ?? r.method_id} · Seed ${r.seed}${r.retry_number > 1 ? ` #${r.retry_number}` : ''}`}
+          values={{ worker: r.worker_id, ...r.provenance }} />)}</div>
     </details>}
   </>
 }
+
 export function ExperimentPage({ id, tab, focus }: { id: string; tab: string | null; focus: string | null }) {
   const resource = useResource(api.experiment(id))
   const summaryRes = useResource(api.results(id))

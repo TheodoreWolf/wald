@@ -9,11 +9,13 @@ import os
 import sys
 import uuid
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 from wald.runner._http import (
     NETWORK_ERRORS,
     collect_provenance,
+    compute_git_diff,
     request_json,
     resolve_api_key,
     resolve_ingest_url,
@@ -21,7 +23,7 @@ from wald.runner._http import (
     resolve_wal_dir,
     transient_error,
 )
-from wald.runner.agent import run_agent, run_local_experiment
+from wald.runner.agent import collect_spec_code_diffs, run_agent, run_local_experiment
 from wald.runner.profiler import allocated_resources
 from wald.runner.subprocess_exec import run_dev_subprocess
 from wald.runner.sync import sync_wals
@@ -41,10 +43,10 @@ def _positive(value: str) -> int:
     return parsed
 
 
-def _trial_index(value: str) -> int:
+def _run_index(value: str) -> int:
     parsed = int(value)
     if parsed < 0:
-        raise argparse.ArgumentTypeError("expected a non-negative trial index")
+        raise argparse.ArgumentTypeError("expected a non-negative run index")
     return parsed
 
 
@@ -55,6 +57,22 @@ def _seconds(value: str) -> float:
     return parsed
 
 
+def _parse_seeds(raw_values: list[str]) -> list[int]:
+    seeds: list[int] = []
+    for raw in raw_values:
+        for part in raw.split(","):
+            token = part.strip()
+            if not token:
+                continue
+            try:
+                seeds.append(int(token))
+            except ValueError as exc:
+                raise ValueError(f"Invalid seed '{token}': expected integer") from exc
+    if not seeds:
+        raise ValueError("Expected at least one integer seed")
+    return list(dict.fromkeys(seeds))
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="wald", description="Run and monitor Wald experiments")
     commands = parser.add_subparsers(dest="action", required=True)
@@ -63,16 +81,32 @@ def _parser() -> argparse.ArgumentParser:
     create.add_argument(
         "--skip-validate", action="store_true", help="skip entrypoint import and binding"
     )
-    agent = commands.add_parser("agent", help="lease and run pending trials")
+    add_seeds = commands.add_parser(
+        "add-seeds", help="add more seed runs to an experiment or method"
+    )
+    add_seeds.add_argument("target_id", help="experiment ID (exp_...) or method ID (mth_...)")
+    add_seeds.add_argument(
+        "--seeds",
+        nargs="+",
+        required=True,
+        help="comma- or space-separated integer seeds (e.g. 3,4,5)",
+    )
+    add_seeds.add_argument(
+        "--method",
+        help="when targeting an experiment, restrict to one method (ID, label, or 'baseline')",
+    )
+    methods_cmd = commands.add_parser("methods", help="list methods in a project")
+    methods_cmd.add_argument("project")
+    agent = commands.add_parser("agent", help="lease and run pending runs")
     agent.add_argument("experiment_id")
-    agent.add_argument("--max-trials", type=_positive)
+    agent.add_argument("--max-runs", "--max-trials", dest="max_runs", type=_positive)
     agent.add_argument("--poll-interval", type=_seconds, default=5.0)
     agent.add_argument("--lease-seconds", type=_positive, default=DEFAULT_LEASE_SECONDS)
-    run = commands.add_parser("run", help="run a YAML experiment or one zero-based trial")
+    run = commands.add_parser("run", help="run a YAML experiment or one zero-based run")
     run.add_argument("yaml", type=Path)
     run.add_argument("--experiment-id", help="lease from an existing experiment")
     for sub in (agent, run):
-        sub.add_argument("--trial-index", type=_trial_index)
+        sub.add_argument("--run-index", "--trial-index", dest="run_index", type=_run_index)
     dev = commands.add_parser("dev", help="profile an arbitrary command after --")
     dev.add_argument("--project")
     dev.add_argument("--name")
@@ -101,7 +135,7 @@ def _parser() -> argparse.ArgumentParser:
         "--max-preempted-attempts",
         type=_positive,
         default=5,
-        help="maximum preempted attempts per trial before marking it failed",
+        help="maximum preempted retries per seed before marking it failed",
     )
     status = commands.add_parser("status", help="list projects or show experiment progress")
     status.add_argument("experiment_id", nargs="?")
@@ -171,6 +205,106 @@ def _dev(args: argparse.Namespace) -> int:
     return result.exit_code if result.exit_code >= 0 else 128 - result.exit_code
 
 
+def _add_seeds(args: argparse.Namespace) -> None:
+    seeds = _parse_seeds(args.seeds)
+    ingest_only = not os.getenv("WALD_SERVER_URL") and bool(os.getenv("WALD_INGEST_URL"))
+    key = resolve_api_key()
+    code_diff: dict[str, Any] | None = None
+
+    # Best-effort fetch of target method's latest git_sha & imported_files for intra-method diff
+    try:
+        if ingest_only:
+            base_url = resolve_ingest_url()
+            if args.target_id.startswith(("mth_", "arm_")):
+                info = request_json(
+                    f"{base_url}/api/v1/agent/methods/{quote(args.target_id, safe='')}",
+                    api_key=key,
+                    timeout=5,
+                )
+                code_diff = compute_git_diff(
+                    info.get("latest_git_sha"), info.get("imported_files") or ()
+                )
+        else:
+            base_url = resolve_server_url()
+            if args.target_id.startswith(("mth_", "arm_")):
+                info = request_json(
+                    f"{base_url}/api/v1/methods/{quote(args.target_id, safe='')}", timeout=5
+                )
+                code_diff = compute_git_diff(
+                    info.get("latest_git_sha"), info.get("imported_files") or ()
+                )
+            else:
+                exp = request_json(
+                    f"{base_url}/api/v1/experiments/{quote(args.target_id, safe='')}", timeout=5
+                )
+                methods = exp.get("methods") or []
+                chosen = None
+                if args.method:
+                    sel = args.method.strip()
+                    chosen = next(
+                        (
+                            m
+                            for m in methods
+                            if m["id"] == sel
+                            or m["label"] == sel
+                            or (sel.lower() == "baseline" and m["is_baseline"])
+                        ),
+                        None,
+                    )
+                elif methods:
+                    chosen = methods[0]
+                if chosen:
+                    info = request_json(
+                        f"{base_url}/api/v1/methods/{quote(chosen['id'], safe='')}", timeout=5
+                    )
+                    code_diff = compute_git_diff(
+                        info.get("latest_git_sha"), info.get("imported_files") or ()
+                    )
+    except NETWORK_ERRORS:
+        pass
+
+    if ingest_only:
+        data = request_json(
+            f"{resolve_ingest_url()}/api/v1/agent/seeds",
+            {
+                "target_id": args.target_id,
+                "seeds": seeds,
+                "method_selector": args.method,
+                "code_diff": code_diff,
+            },
+            api_key=key,
+        )
+    elif args.target_id.startswith(("mth_", "arm_")):
+        data = request_json(
+            f"{resolve_server_url()}/api/v1/methods/{quote(args.target_id, safe='')}/seeds",
+            {"seeds": seeds, "code_diff": code_diff},
+        )
+    else:
+        data = request_json(
+            f"{resolve_server_url()}/api/v1/experiments/{quote(args.target_id, safe='')}/seeds",
+            {"seeds": seeds, "method_selector": args.method, "code_diff": code_diff},
+        )
+
+    indices = data.get("run_indices") or []
+    idx_str = f"{indices[0]}..{indices[-1]}" if len(indices) > 1 else (str(indices[0]) if indices else "-")
+    print(
+        f"target={data['target_id']}  added={data['added_runs']}  "
+        f"reused={data['reused_runs']}  run_indices={idx_str}"
+    )
+
+
+def _methods(project: str) -> None:
+    url = f"{resolve_server_url()}/api/v1/projects/{quote(project, safe='')}/methods"
+    methods = request_json(url)["methods"]
+    for m in methods:
+        sha = (m.get("latest_git_sha") or "-")[:8]
+        seeds = f"{len(m.get('completed_seeds', []))}/{len(m.get('seeds', []))}"
+        print(
+            f"{m['id']}  {m.get('name') or '-'}  {m['entrypoint']}  "
+            f"seeds={seeds}  sha={sha}"
+        )
+
+
 def _status(experiment_id: str | None) -> None:
     url = f"{resolve_server_url()}/api/v1"
     if not experiment_id:
@@ -178,7 +312,7 @@ def _status(experiment_id: str | None) -> None:
             print(
                 f"{project.get('name', project.get('project'))}  "
                 f"experiments={project.get('experiment_count', 0)}  "
-                f"running={project.get('active_attempts', 0)}  dev={project.get('active_dev_runs', 0)}"
+                f"running={project.get('active_runs', 0)}  dev={project.get('active_dev_runs', 0)}"
             )
         return
     data = request_json(f"{url}/experiments/{quote(experiment_id, safe='')}")
@@ -189,9 +323,10 @@ def _status(experiment_id: str | None) -> None:
         print(f"hypothesis [{verdict}]: {statement}")
     counts = data.get("progress") or data.get("counts") or {}
     if not counts:
-        for trial in data.get("trials", []):
-            status = trial["status"]
-            counts[status] = counts.get(status, 0) + 1
+        for run in data.get("runs", []):
+            if run.get("is_latest") and not run.get("archived"):
+                status = run.get("effective_status") or run["status"]
+                counts[status] = counts.get(status, 0) + 1
     print("  ".join(f"{key}={value}" for key, value in counts.items()))
 
 
@@ -224,8 +359,8 @@ def _cluster(args: argparse.Namespace) -> None:
                 continue
             print(
                 f"{item['name']}  status={item['status']}  "
-                f"running={item['running_attempts'] + item['running_dev_runs']}  "
-                f"recent={item['recently_finished_attempts'] + item['recently_finished_dev_runs']}"
+                f"running={item['running_runs'] + item['running_dev_runs']}  "
+                f"recent={item['recently_finished_runs'] + item['recently_finished_dev_runs']}"
             )
 
 
@@ -288,22 +423,32 @@ def _dispatch(args: argparse.Namespace) -> int:
         spec = load_experiment_yaml(args.yaml)
         if not args.skip_validate:
             validate_entrypoint_kwargs(spec)
+        ingest_only = not os.getenv("WALD_SERVER_URL") and bool(os.getenv("WALD_INGEST_URL"))
+        key = resolve_api_key()
+        base_url = resolve_ingest_url() if ingest_only else resolve_server_url()
+        code_diffs = collect_spec_code_diffs(
+            spec, base_url=base_url, api_key=key, agent_mode=ingest_only
+        )
         payload = {
             "raw_yaml": spec.raw_yaml,
             "provenance": collect_provenance(),
+            "code_diffs": code_diffs,
         }
-        if not os.getenv("WALD_SERVER_URL") and os.getenv("WALD_INGEST_URL"):
-            data = request_json(
-                f"{resolve_ingest_url()}/api/v1/agent/experiments",
-                payload,
-                api_key=resolve_api_key(),
-            )
+        if ingest_only:
+            data = request_json(f"{base_url}/api/v1/agent/experiments", payload, api_key=key)
         else:
-            data = request_json(f"{resolve_server_url()}/api/v1/experiments", payload)
+            data = request_json(f"{base_url}/api/v1/experiments", payload)
+        reused = data.get("reused_run_count", 0)
+        queued = data.get("queued_run_count", data["run_count"])
+        extra = f" (queued={queued}, reused={reused})" if reused else ""
         print(
-            f"experiment_id={data['experiment_id']}  arms={data['arm_count']}  "
-            f"trials={data['trial_count']}  varying_keys={', '.join(data['varying_keys']) or '-'}"
+            f"experiment_id={data['experiment_id']}  methods={data['method_count']}  "
+            f"runs={data['run_count']}{extra}  varying_keys={', '.join(data['varying_keys']) or '-'}"
         )
+    elif args.action == "add-seeds":
+        _add_seeds(args)
+    elif args.action == "methods":
+        _methods(args.project)
     elif args.action == "agent" or (args.action == "run" and args.experiment_id):
         if args.action == "run" and (args.offline or os.getenv("WALD_MODE") == "offline"):
             raise ValueError("--experiment-id requires online access")
@@ -311,10 +456,10 @@ def _dispatch(args: argparse.Namespace) -> int:
             args.experiment_id,
             ingest_url=resolve_ingest_url(),
             api_key=resolve_api_key(),
-            max_trials=getattr(args, "max_trials", None),
+            max_runs=getattr(args, "max_runs", None),
             poll_interval=getattr(args, "poll_interval", 5.0),
             lease_seconds=getattr(args, "lease_seconds", DEFAULT_LEASE_SECONDS),
-            trial_index=args.trial_index,
+            run_index=args.run_index,
             preempt_grace_seconds=args.preempt_grace_seconds,
             sample_interval=args.sample_interval,
         )
@@ -322,7 +467,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     elif args.action == "run":
         results = run_local_experiment(
             args.yaml,
-            trial_index=args.trial_index,
+            run_index=args.run_index,
             offline=args.offline,
             preempt_grace_seconds=args.preempt_grace_seconds,
             sample_interval=args.sample_interval,

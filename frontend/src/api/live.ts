@@ -12,9 +12,9 @@ export interface LiveEvent {
   type: typeof updates[number] | 'ping'
   project?: string | null
   experiment_id?: string
+  method_id?: string
   dev_run_id?: string
-  attempt_id?: string
-  run_kind?: 'attempt' | 'dev'
+  run_kind?: 'run' | 'dev'
   run_id?: string
   keys?: string[]
   status?: Status

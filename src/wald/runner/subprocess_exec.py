@@ -1,4 +1,4 @@
-"""Shared process supervisor for Python attempts and arbitrary dev commands."""
+"""Shared process supervisor for Python experiment runs and arbitrary dev commands."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from wald.runner._http import ParentWAL, atomic_write, collect_provenance
+from wald.runner._http import ParentWAL, atomic_write, collect_provenance, git_root
 from wald.runner.profiler import ProcessTreeProfiler
 from wald.types import RunKind, RunStatus
 
@@ -103,16 +103,12 @@ def _supervise(
                 _signal_group(child.pid, signal.SIGKILL)
             if not done and child.poll() is not None:
                 done = True
-                # A surviving worker can keep writing to the inherited pipe
-                # indefinitely. Stop the group before draining buffered bytes.
                 _signal_group(child.pid, signal.SIGKILL)
             if selector.get_map() and selector.select(0 if done else 0.1):
                 data = os.read(child.stderr.fileno(), _TAIL_BYTES)
                 if not data:
                     selector.unregister(child.stderr)
                 else:
-                    # Match across chunk boundaries and retain the diagnosis
-                    # even when later traceback text pushes it out of the tail.
                     block = tail + data
                     saw_oom |= any(token in block for token in _OOM)
                     tail = block[-_TAIL_BYTES:]
@@ -152,9 +148,9 @@ def _execute(
     api_key: str | None,
     sample_interval: float,
     experiment_id: str | None = None,
-    trial_id: str | None = None,
-    arm_id: str | None = None,
+    method_id: str | None = None,
     output_path: Path | None = None,
+    imported_files_path: Path | None = None,
     metric_name: str | None = None,
     shutdown: Shutdown | None = None,
     provenance: dict[str, Any] | None = None,
@@ -171,8 +167,7 @@ def _execute(
         "WALD_RUN_KIND": kind.value,
         "WALD_PROJECT": project,
         "WALD_EXPERIMENT_ID": experiment_id,
-        "WALD_TRIAL_ID": trial_id,
-        "WALD_ARM_ID": arm_id,
+        "WALD_METHOD_ID": method_id,
         "WALD_WAL_PATH": str(wal_dir / f"{run_id}.child.wal.jsonl"),
         "WALD_INGEST_URL": ingest_url,
         "WALD_API_KEY": api_key if ingest_url else None,
@@ -226,6 +221,12 @@ def _execute(
                         _signal_group(child.pid, signal.SIGKILL)
                         raise
 
+            if imported_files_path and imported_files_path.exists():
+                with suppress(OSError, ValueError):
+                    imported = json.loads(imported_files_path.read_text(encoding="utf-8"))
+                    if isinstance(imported, list) and imported:
+                        wal.append({"type": "provenance", "data": {"imported_files": imported}})
+
             if result.status == RunStatus.COMPLETED and output_path and output_path.exists():
                 objective = json.loads(output_path.read_text(encoding="utf-8"))
                 result = SubprocessResult(
@@ -261,12 +262,11 @@ def _execute(
             wal.close()
 
 
-def run_attempt_subprocess(
+def run_experiment_subprocess(
     *,
-    attempt_id: str,
+    run_id: str,
     experiment_id: str,
-    trial_id: str,
-    arm_id: str,
+    method_id: str,
     project: str,
     entrypoint: str,
     kwargs: dict[str, Any],
@@ -284,6 +284,8 @@ def run_attempt_subprocess(
     with tempfile.TemporaryDirectory(prefix="wald-") as directory:
         payload = Path(directory) / "payload.json"
         output = Path(directory) / "objective.json"
+        imported = Path(directory) / "imported_files.json"
+        repo_root = git_root()
         payload.write_text(
             json.dumps(
                 {
@@ -291,23 +293,25 @@ def run_attempt_subprocess(
                     "kwargs": kwargs,
                     "metric_name": metric_name,
                     "output_path": str(output),
+                    "imported_files_path": str(imported),
+                    "git_root": str(repo_root) if repo_root else None,
                 }
             ),
             encoding="utf-8",
         )
         return _execute(
             [sys.executable, "-m", "wald.runner._child_entry", str(payload)],
-            run_id=attempt_id,
-            kind=RunKind.ATTEMPT,
+            run_id=run_id,
+            kind=RunKind.RUN,
             project=project,
             wal_dir=wal_dir,
             ingest_url=ingest_url,
             api_key=api_key,
             sample_interval=sample_interval,
             experiment_id=experiment_id,
-            trial_id=trial_id,
-            arm_id=arm_id,
+            method_id=method_id,
             output_path=output,
+            imported_files_path=imported,
             metric_name=metric_name,
             shutdown=shutdown,
             provenance=provenance,

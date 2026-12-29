@@ -1,17 +1,17 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import type { ArmComparison, Results } from '../api/types'
+import type { MethodComparison, Results } from '../api/types'
 import { number } from '../format'
 
 type Row = Results['rows'][number]
 
 interface ForestItem {
-  arm_id: string
+  method_id: string
   label: string
   color: string
-  cmp: ArmComparison
+  cmp: MethodComparison
 }
 
-const VERDICT_COLOR: Record<ArmComparison['verdict'], string> = {
+const VERDICT_COLOR: Record<MethodComparison['verdict'], string> = {
   better: 'var(--accent)',
   worse: 'var(--red)',
   equivalent: 'var(--warning)',
@@ -46,13 +46,12 @@ export function ForestPlot({
   correction: string
   rope: number | null
   colorAt: (index: number) => string
-  onSelect?: (armId: string) => void
+  onSelect?: (methodId: string) => void
 }) {
   const svg = useRef<SVGSVGElement>(null)
   const [valueW, setValueW] = useState(0)
   useLayoutEffect(() => {
     if (!svg.current) return
-    // Measure the full label, including the optional q-value, in viewBox units.
     let widest = 0
     for (const label of svg.current.querySelectorAll<SVGTextElement>('.forest-val')) {
       widest = Math.max(widest, label.getComputedTextLength())
@@ -63,7 +62,7 @@ export function ForestPlot({
   const items: ForestItem[] = rows.flatMap((row, i) => {
     const cmp = row.comparisons?.[metric]
     if (!cmp || cmp.delta == null) return []
-    return [{ arm_id: row.arm_id, label: row.label, color: colorAt(i), cmp }]
+    return [{ method_id: row.method_id, label: row.label, color: colorAt(i), cmp }]
   })
   if (!items.length) return null
 
@@ -155,9 +154,9 @@ export function ForestPlot({
               : fmtDelta(cmp.delta)
             return (
               <g
-                key={item.arm_id}
+                key={item.method_id}
                 className="forest-row"
-                onClick={() => onSelect?.(item.arm_id)}
+                onClick={() => onSelect?.(item.method_id)}
               >
                 <rect x={0} y={y - rowH / 2} width={width} height={rowH} fill="transparent" />
                 <circle cx={10} cy={y} r={3.5} fill={item.color} />

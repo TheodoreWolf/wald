@@ -136,28 +136,28 @@ def test_create_and_lease(clients, method, params, count):
     raw = SPEC + "seed_kwarg: rng\nsweep: {method: " + method + ", " + params + "}"
     exp = post(ingest, "/agent/experiments", raw_yaml=raw, provenance={"git_dirty": True})
     eid = exp["experiment_id"]
-    assert exp["arm_count"] == count and exp["trial_count"] == count * 2
+    assert exp["method_count"] == count and exp["run_count"] == count * 2
     info = ui.get(f"{API}/experiments/{eid}").json()
     assert info["provenance"]["git_dirty"] and info["raw_yaml"] == raw
-    assert len(info["arms"]) == count and info["progress"]["pending"] == count * 2
-    assert info["arms"][0]["is_baseline"] == (method == "oat")
-    lease = post(ingest, "/agent/lease", experiment_id=eid, worker_id="w", trial_index=1)
-    assert lease["kwargs"] == dict(info["arms"][0]["resolved_kwargs"], rng=8)
-    assert lease["trial_index"] == 1 and lease["metric"] == {"name": "loss", "goal": "minimize"}
-    empty = post(ingest, "/agent/lease", experiment_id=eid, worker_id="another", trial_index=1)
+    assert len(info["methods"]) == count and info["progress"]["pending"] == count * 2
+    assert info["methods"][0]["is_baseline"] == (method == "oat")
+    lease = post(ingest, "/agent/lease", experiment_id=eid, worker_id="w", run_index=1)
+    assert lease["kwargs"] == dict(info["methods"][0]["resolved_kwargs"], rng=8)
+    assert lease["run_index"] == 1 and lease["metric"] == {"name": "loss", "goal": "minimize"}
+    empty = post(ingest, "/agent/lease", experiment_id=eid, worker_id="another", run_index=1)
     assert empty == dict(
         leased=False,
         experiment_done=False,
         running_count=1,
         pending_count=count * 2 - 1,
-        trial_status="running",
+        run_status="running",
     )
     missing = ingest.post(
         f"{API}/agent/lease",
-        json={"experiment_id": eid, "worker_id": "another", "trial_index": 999},
+        json={"experiment_id": eid, "worker_id": "another", "run_index": 999},
     )
     assert missing.status_code == 404
-    assert ui.get(API + "/projects").json()["projects"][0]["active_attempts"] == 1
+    assert ui.get(API + "/projects").json()["projects"][0]["active_runs"] == 1
     assert ui.post(API + "/experiments", json={"raw_yaml": "bad"}).status_code == 422
 
 
@@ -165,8 +165,8 @@ def test_atomic_leasing(db):
     eid = db.create_experiment(SPEC)["experiment_id"]
     with ThreadPoolExecutor(max_workers=8) as pool:
         replies = list(pool.map(lambda i: db.lease(eid, str(i)), range(16)))
-    assert sorted(r["trial_index"] for r in replies if r["leased"]) == [0, 1]
-    assert len(db.active()["attempts"]) == 2
+    assert sorted(r["run_index"] for r in replies if r["leased"]) == [0, 1]
+    assert len(db.active()["runs"]) == 2
 
 
 def test_retry_stale_lease_late_wal_and_agent_completion(clients, db):
@@ -177,34 +177,34 @@ def test_retry_stale_lease_late_wal_and_agent_completion(clients, db):
     def lease():
         return post(ingest, "/agent/lease", worker_id="host", experiment_id=eid)
 
-    def log(attempt, *events):
-        return post(ingest, "/ingest/batch", run_kind="attempt", run_id=attempt, events=events)
+    def log(run_id, *events):
+        return post(ingest, "/ingest/batch", run_kind="run", run_id=run_id, events=events)
 
     old = lease()
-    aid = old["attempt_id"]
-    bad = ingest.post(API + "/agent/heartbeat", json=dict(attempt_id=aid, worker_id="other"))
+    rid = old["run_id"]
+    bad = ingest.post(API + "/agent/heartbeat", json=dict(run_id=rid, worker_id="other"))
     assert bad.status_code == 409
-    assert post(ingest, "/agent/heartbeat", attempt_id=aid, worker_id="host")["ok"]
-    log(aid, metric(1, loss=-100))
+    assert post(ingest, "/agent/heartbeat", run_id=rid, worker_id="host")["ok"]
+    log(rid, metric(1, loss=-100))
     with db.transaction(write=True) as conn:
-        conn.execute("UPDATE attempts SET lease_expires_at='2000-01-01T00:00:00Z'")
+        conn.execute("UPDATE runs SET lease_expires_at='2000-01-01T00:00:00Z'")
     retry = lease()
-    assert retry["trial_id"] == old["trial_id"] and retry["attempt_number"] == 2
+    assert retry["method_id"] == old["method_id"] and retry["seed"] == old["seed"] and retry["retry_number"] == 2
     assert (
         ingest.post(
-            API + "/agent/heartbeat", json=dict(attempt_id=aid, worker_id="host")
+            API + "/agent/heartbeat", json=dict(run_id=rid, worker_id="host")
         ).status_code
         == 409
     )
     assert (
         ingest.post(
-            API + "/agent/complete", json=dict(attempt_id=aid, status="completed")
+            API + "/agent/complete", json=dict(run_id=rid, status="completed")
         ).status_code
         == 409
     )
-    log(aid, metric(2, loss=-101), dict(type="status", status="completed"))
-    for attempt, value in [(retry, 3), (lease(), 5)]:
-        current = attempt["attempt_id"]
+    log(rid, metric(2, loss=-101), dict(type="status", status="completed"))
+    for leased_run, value in [(retry, 3), (lease(), 5)]:
+        current = leased_run["run_id"]
         log(
             current,
             metric(1, loss=value),
@@ -213,13 +213,13 @@ def test_retry_stale_lease_late_wal_and_agent_completion(clients, db):
             dict(type="status", status="completed"),
         )
         result = post(
-            ingest, "/agent/complete", attempt_id=current, status="completed", exit_code=0
+            ingest, "/agent/complete", run_id=current, status="completed", exit_code=0
         )
-        assert result["trial_status"] == "completed"
+        assert result["run_status"] == "completed"
     assert result["experiment_status"] == "completed" and lease()["experiment_done"]
     info = ui.get(path).json()
-    assert info["attempts"][0]["status"] == "preempted"
-    assert info["attempts"][1]["provenance"] == {"host": "node"}
+    assert info["runs"][0]["status"] == "preempted"
+    assert info["runs"][1]["provenance"] == {"host": "node"}
     assert info["best_metric"] == 3 and info["progress"]["completed"] == 2
     curve = ui.get(path + "/metrics?aggregate=mean_std").json()["series"]["loss"][0]
     assert curve["y"] == [4] and curve["y_low"] == pytest.approx([4 - 2**0.5]) and curve["n_seeds"] == 2
@@ -230,7 +230,7 @@ def test_retry_stale_lease_late_wal_and_agent_completion(clients, db):
     assert results["metrics"]["loss"]["std"] == pytest.approx(2**0.5)
     assert results["metrics"]["loss"]["n"] == 2
     assert results["metrics"]["loss"]["ci_low"] is not None and results["metrics"]["loss"]["ci_high"] is not None
-    assert len(results["trials"][0]["attempts"]) == 2
+    assert len(results["runs"][0]["retries"]) == 1
     assert [r["value"] for r in ui.get(path + "/export").json()["rows"]] == [3, 5]
     with db.transaction() as conn:
         assert [
@@ -244,17 +244,17 @@ def test_retry_stale_lease_late_wal_and_agent_completion(clients, db):
 @pytest.mark.parametrize("status", ["failed", "oom", "preempted"])
 def test_terminal_states(db, status):
     eid = db.create_experiment(SPEC)["experiment_id"]
-    attempt = db.lease(eid, "host")["attempt_id"]
-    db.ingest_batch("attempt", attempt, [metric(0, loss=9)])
-    result = db.complete(attempt, status, 137, "traceback")
-    assert result["trial_status"] == ("pending" if status == "preempted" else "failed")
-    assert db.experiment(eid)["attempts"][0]["stderr_tail"] == "traceback"
+    rid = db.lease(eid, "host")["run_id"]
+    db.ingest_batch("run", rid, [metric(0, loss=9)])
+    result = db.complete(rid, status, 137, "traceback")
+    assert result["run_status"] == ("pending" if status == "preempted" else "failed")
+    assert db.experiment(eid)["runs"][0]["stderr_tail"] == "traceback"
     assert db.metrics(experiment_id=eid)["series"] == {}
     assert db.results(eid)["rows"][0]["metrics"] == {}
     if status == "preempted":
-        assert db.lease(eid, "host")["attempt_number"] == 2
+        assert db.lease(eid, "host")["retry_number"] == 2
     else:
-        other = db.lease(eid, "host")["attempt_id"]
+        other = db.lease(eid, "host")["run_id"]
         assert db.complete(other, "completed")["experiment_status"] == "failed"
 
 
@@ -263,7 +263,7 @@ def test_dev_gzip_isolation_active_and_exports(clients):
     exp = post(ui, "/experiments", raw_yaml=SPEC + "sweep: {method: grid, factors: {lr: [1,2]}}")
     eid = exp["experiment_id"]
     path = f"{API}/experiments/{eid}"
-    attempt = post(ingest, "/agent/lease", worker_id="host", experiment_id=eid)["attempt_id"]
+    run_id = post(ingest, "/agent/lease", worker_id="host", experiment_id=eid)["run_id"]
     dev = post(
         ingest,
         "/ingest/dev/start",
@@ -274,7 +274,7 @@ def test_dev_gzip_isolation_active_and_exports(clients):
         provenance={"cluster": "local"},
     )["dev_run_id"]
     active = ui.get(API + "/active").json()
-    assert active["attempts"][0]["id"] == attempt and active["dev_runs"][0]["id"] == dev
+    assert active["runs"][0]["id"] == run_id and active["dev_runs"][0]["id"] == dev
     events = [
         metric(1, loss=90, **{"sys/cpu": 50}),
         metric(2, loss=100),
@@ -300,12 +300,12 @@ def test_dev_gzip_isolation_active_and_exports(clients):
     post(
         ingest,
         "/ingest/batch",
-        run_kind="attempt",
-        run_id=attempt,
+        run_kind="run",
+        run_id=run_id,
         events=[metric(i, loss=i, **{"prof/step_ms": 2}) for i in range(1000)],
     )
-    post(ingest, "/agent/complete", attempt_id=attempt, status="completed")
-    assert ui.get(API + "/active").json() == dict(attempts=[], dev_runs=[])
+    post(ingest, "/agent/complete", run_id=run_id, status="completed")
+    assert ui.get(API + "/active").json() == dict(runs=[], dev_runs=[])
     project = ui.get(API + "/projects/physics").json()
     assert project["dev_run_count"] == 1 and [e["id"] for e in project["experiments"]] == [eid]
     assert dev not in ui.get(path + "/results").text
@@ -319,7 +319,7 @@ def test_dev_gzip_isolation_active_and_exports(clients):
     assert ui.get(path + "/metrics?group=system").json()["metric_keys"] == ["prof/step_ms"]
     exported = ui.get(path + "/export").json()
     assert len(exported["rows"]) == 1000 and exported["varying_keys"] == ["lr"]
-    assert all(r["attempt_id"] == attempt and r["lr"] == 1 for r in exported["rows"])
+    assert all(r["run_id"] == run_id and r["lr"] == 1 for r in exported["rows"])
     extra = ui.get(path + "/export?keys=prof/step_ms&include_system=true").json()
     assert len(extra["rows"]) == 1000 and extra["rows"][0]["metric_key"] == "prof/step_ms"
     assert ui.get(path + "/metrics?ema=1").status_code == 422
@@ -417,7 +417,7 @@ def test_batch_rejections(clients, db):
     assert invalid.status_code == 422
     assert ui.get(f"{API}/dev/{run}").json()["metric_keys"] == []
     missing = ingest.post(
-        API + "/ingest/batch", json=dict(run_kind="attempt", run_id=run, events=[])
+        API + "/ingest/batch", json=dict(run_kind="run", run_id=run, events=[])
     )
     assert missing.status_code == 404
 
@@ -451,40 +451,39 @@ def test_sse_cross_thread_filters_ping_and_commit(db):
 
 def test_full_resolution_seed_aggregation(db):
     eid = db.create_experiment(SPEC)["experiment_id"]
-    # Per-seed extrema have different steps. Aggregate at the original steps first.
     for i in range(2):
-        run = db.lease(eid, "host")["attempt_id"]
+        run = db.lease(eid, "host")["run_id"]
         db.ingest_batch(
-            "attempt", run, [metric(j, loss=100 if j == 10 + i else 0) for j in range(2000)]
+            "run", run, [metric(j, loss=100 if j == 10 + i else 0) for j in range(2000)]
         )
     curve = db.metrics(experiment_id=eid, aggregate="mean_std", max_points=10)["series"]["loss"][0]
     assert max(curve["y"]) == 50
     assert max(curve["y_high"]) == pytest.approx(50 + 50 * 2**0.5)
     assert len(curve["x"]) <= 10
-    db.ingest_batch("attempt", run, [metric(2000, loss=1)])
+    db.ingest_batch("run", run, [metric(2000, loss=1)])
     curve = db.metrics(experiment_id=eid, aggregate="median_iqr", max_points=10)["series"]["loss"][
         0
     ]
     assert curve["x"][-1] == 2000 and curve["y"][-1] == 1
 
 
-def test_expired_completion_cannot_claim_trial(db, clients):
+def test_expired_completion_cannot_claim_run(db, clients):
     ingest, _ = clients
     eid = db.create_experiment(SPEC)["experiment_id"]
     old = db.lease(eid, "lost", lease_seconds=-1)
     new = db.lease(eid, "replacement")
-    assert new["trial_id"] == old["trial_id"]
+    assert new["method_id"] == old["method_id"] and new["seed"] == old["seed"]
     for action, fields in [
         ("heartbeat", dict(worker_id="lost")),
         ("complete", dict(status="completed", objective_value=99)),
     ]:
         response = ingest.post(
-            f"{API}/agent/{action}", json=dict(attempt_id=old["attempt_id"], **fields)
+            f"{API}/agent/{action}", json=dict(run_id=old["run_id"], **fields)
         )
         assert response.status_code == 409
     info = db.experiment(eid)
-    assert info["attempts"][0]["status"] == "preempted"
-    assert info["trials"][0]["latest_attempt_id"] == new["attempt_id"]
+    assert info["runs"][0]["status"] == "preempted"
+    assert info["runs"][1]["id"] == new["run_id"] and info["runs"][1]["is_latest"]
     assert info["progress"]["running"] == 1
     assert info["best_metric"] is None
 
@@ -493,56 +492,57 @@ def test_expired_completion_cannot_claim_trial(db, clients):
 def test_outage_can_renew_and_complete_before_reassignment(db, refresh):
     eid = db.create_experiment(SPEC)["experiment_id"]
     for index in range(2):
-        aid = db.lease(eid, "owner", lease_seconds=-1)["attempt_id"]
-        db.ingest_batch("attempt", aid, [metric(0, loss=5)])
+        rid = db.lease(eid, "owner", lease_seconds=-1)["run_id"]
+        db.ingest_batch("run", rid, [metric(0, loss=5)])
         if refresh:
-            assert not db.active()["attempts"]
-            assert db.experiment(eid)["trials"][index]["status"] == "pending"
+            assert not db.active()["runs"]
+            assert db.experiment(eid)["runs"][index]["effective_status"] == "pending"
         if index == 0:
             with pytest.raises(Conflict):
-                db.heartbeat(aid, "stranger")
-            renewed = db.heartbeat(aid, "owner", lease_seconds=60)
-            (attempt,) = db.active()["attempts"]
-            assert renewed == dict(ok=True, lease_expires_at=attempt["lease_expires_at"])
-            assert attempt["finished_at"] is None
-            assert db.experiment(eid)["trials"][index]["summary"] == {"loss": 5}
-        result = db.complete(aid, "completed", objective_value=3 if index else None)
-        assert result["trial_status"] == "completed"
+                db.heartbeat(rid, "stranger")
+            renewed = db.heartbeat(rid, "owner", lease_seconds=60)
+            (run_item,) = db.active()["runs"]
+            assert renewed == dict(ok=True, lease_expires_at=run_item["lease_expires_at"])
+            assert run_item["finished_at"] is None
+            assert db.experiment(eid)["runs"][index]["summary"] == {"loss": 5}
+        result = db.complete(rid, "completed", objective_value=3 if index else None)
+        assert result["run_status"] == "completed"
         with pytest.raises(Conflict):
-            db.heartbeat(aid, "owner")
+            db.heartbeat(rid, "owner")
         with pytest.raises(Conflict):
-            db.complete(aid, "failed")
+            db.complete(rid, "failed")
     info = db.experiment(eid)
     assert info["status"] == "completed"
-    assert [t["objective_value"] for t in info["trials"]] == [5, 3]
+    assert [r["objective_value"] for r in info["runs"] if r["is_latest"]] == [5, 3]
     assert info["best_metric"] == 3
 
 
-def test_terminal_wal_recovers_unclaimed_attempt(db):
+def test_terminal_wal_recovers_unclaimed_run(db):
     eid = db.create_experiment(SPEC)["experiment_id"]
-    aid = db.lease(eid, "owner", lease_seconds=-1)["attempt_id"]
-    assert not db.active()["attempts"]
+    rid = db.lease(eid, "owner", lease_seconds=-1)["run_id"]
+    assert not db.active()["runs"]
     events = [metric(1, loss=4), dict(type="status", status="completed", wall_time=1002)]
-    db.ingest_batch("attempt", aid, events)
+    db.ingest_batch("run", rid, events)
     assert db.experiment(eid)["best_metric"] == 4
-    db.complete(aid, "completed")
-    attempt = db.experiment(eid)["attempts"][0]
-    assert datetime.fromisoformat(attempt["finished_at"]).timestamp() == 1002
+    db.complete(rid, "completed")
+    run_rec = db.experiment(eid)["runs"][0]
+    assert datetime.fromisoformat(run_rec["finished_at"]).timestamp() == 1002
 
 
 @pytest.mark.parametrize("timeout", [False, True])
-def test_preemption_limit_fails_trial_and_experiment(tmp_path, timeout):
+def test_preemption_limit_fails_run_and_experiment(tmp_path, timeout):
     db = Database(tmp_path / "cap.db", max_preempted_attempts=2)
     eid = db.create_experiment(SPEC.replace("[4, 8]", "[4]"))["experiment_id"]
-    first = db.lease(eid, "first")["attempt_id"]
-    assert db.complete(first, "preempted")["trial_status"] == "pending"
-    second = db.lease(eid, "second", lease_seconds=-1)["attempt_id"]
+    first = db.lease(eid, "first")["run_id"]
+    assert db.complete(first, "preempted")["run_status"] == "pending"
+    second = db.lease(eid, "second", lease_seconds=-1)["run_id"]
     if not timeout:
-        assert db.complete(second, "preempted")["trial_status"] == "failed"
+        assert db.complete(second, "preempted")["run_status"] == "failed"
     assert db.lease(eid, "third")["experiment_done"]
     info = db.experiment(eid)
-    assert info["status"] == info["trials"][0]["status"] == "failed"
-    assert [a["status"] for a in info["attempts"]] == ["preempted", "preempted"]
+    assert info["status"] == "failed"
+    assert info["runs"][-1]["effective_status"] == "failed"
+    assert [r["status"] for r in info["runs"]] == ["preempted", "preempted"]
     with pytest.raises(Conflict):
         db.heartbeat(second, "second")
     with pytest.raises(Conflict):
@@ -555,11 +555,11 @@ def test_observation_survives_reopen_and_replay(tmp_path):
     eid = db.create_experiment(
         SPEC + "sweep: {method: random, n_samples: 1, rng_seed: 42, space: {lr: [3]}}"
     )["experiment_id"]
-    run = db.lease(eid, "host")["attempt_id"]
+    run = db.lease(eid, "host")["run_id"]
     db.complete(run, "completed", objective_value=13)
     db.close()
     db = Database(filename)
-    db.ingest_batch("attempt", run, [metric(1, loss=7)])
+    db.ingest_batch("run", run, [metric(1, loss=7)])
     db.complete(run, "completed")
     assert db.experiment(eid)["best_metric"] == 13
     with db.transaction() as conn:
@@ -639,13 +639,13 @@ def test_wal_retries_overlap_and_stream_isolation(clients, db):
 
 
 def test_wal_cursor_rolls_back_on_failure_and_serializes_retries(db):
-    run = db.lease(db.create_experiment(SPEC)["experiment_id"], "host")["attempt_id"]
+    run = db.lease(db.create_experiment(SPEC)["experiment_id"], "host")["run_id"]
     point = dict(metric(1, x=10), wal_offset=1)
     with pytest.raises(ValueError, match="finite"):
-        db.ingest_batch("attempt", run, [dict(point, values={"x": float("nan")})], "worker")
+        db.ingest_batch("run", run, [dict(point, values={"x": float("nan")})], "worker")
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(
-            pool.map(lambda _: db.ingest_batch("attempt", run, [point], "worker"), range(4))
+            pool.map(lambda _: db.ingest_batch("run", run, [point], "worker"), range(4))
         )
     assert sum(r["accepted"] for r in results) == 1
     assert sum(r["skipped"] for r in results) == 3
@@ -655,15 +655,15 @@ def test_wal_cursor_rolls_back_on_failure_and_serializes_retries(db):
 def test_wall_time_aligns_sequential_seeds(db, uneven):
     eid = db.create_experiment(SPEC)["experiment_id"]
     for i, start in enumerate((1000, 5000)):
-        run = db.lease(eid, "worker")["attempt_id"]
+        run = db.lease(eid, "worker")["run_id"]
         with db.transaction(write=True) as conn:
             conn.execute(
-                "UPDATE attempts SET started_at=? WHERE id=?",
+                "UPDATE runs SET started_at=? WHERE id=?",
                 (datetime.fromtimestamp(start, UTC).isoformat(), run),
             )
         steps = [0, 1, 2] if uneven and i else [0, 2]
         points = [dict(metric(j, loss=2 * i + j), wall_time=start + j) for j in steps]
-        db.ingest_batch("attempt", run, points)
+        db.ingest_batch("run", run, points)
         db.complete(run, "completed")
 
     def curves(mode):
@@ -798,8 +798,8 @@ def test_csv_escapes_formulas_but_preserves_numbers(clients, db):
 """
     )
     eid = db.create_experiment(spec)["experiment_id"]
-    run = db.lease(eid, "host")["attempt_id"]
-    db.ingest_batch("attempt", run, [metric(1, **{"=x": -3})])
+    run = db.lease(eid, "host")["run_id"]
+    db.ingest_batch("run", run, [metric(1, **{"=x": -3})])
     db.complete(run, "completed")
     response = ui.get(f"{API}/experiments/{eid}/results.csv")
     rows = list(csv.DictReader(io.StringIO(response.text, newline="")))
@@ -816,18 +816,18 @@ def test_startup_extends_running_leases_across_restart(tmp_path):
     # Force the lease to appear already expired during an outage while server was down.
     with db1.transaction(write=True) as conn:
         conn.execute(
-            "UPDATE attempts SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?",
-            (lease["attempt_id"],),
+            "UPDATE runs SET lease_expires_at='2000-01-01T00:00:00Z' WHERE id=?",
+            (lease["run_id"],),
         )
     db1.close()
 
     # Reopening on startup grants one lease window before idle workers can steal it.
     db2 = Database(db_path)
     try:
-        other = db2.lease(eid, "stealer", trial_index=lease["trial_index"])
+        other = db2.lease(eid, "stealer", run_index=lease["run_index"])
         assert other["leased"] is False
-        assert other["trial_status"] == "running"
-        assert db2.heartbeat(lease["attempt_id"], "owner")["ok"] is True
+        assert other["run_status"] == "running"
+        assert db2.heartbeat(lease["run_id"], "owner")["ok"] is True
     finally:
         db2.close()
 
@@ -1055,11 +1055,11 @@ seeds: [0, 1, 2]
         experiment_id=eid_a,
         worker_id="h200-1-10",
         provenance={"cluster": "cluster-a", "host": "h200-1", "gpu_model": "H200", "slurm_job_id": "4201"},
-    )["attempt_id"]
-    post(ingest, "/agent/complete", attempt_id=a0, status="completed", objective_value=12.5)
+    )["run_id"]
+    post(ingest, "/agent/complete", run_id=a0, status="completed", objective_value=12.5)
     with db.transaction(write=True) as conn:
         conn.execute(
-            "UPDATE attempts SET started_at=?, finished_at=? WHERE id=?",
+            "UPDATE runs SET started_at=?, finished_at=? WHERE id=?",
             (iso_ago(360), iso_ago(300), a0),
         )  # 60s duration, finished 5m ago
 
@@ -1069,12 +1069,12 @@ seeds: [0, 1, 2]
         experiment_id=eid_a,
         worker_id="h200-1-11",
         provenance={"cluster": "CLUSTER-A", "host": "h200-1", "gpu_model": "H200", "slurm_job_id": "4202"},
-    )["attempt_id"]
+    )["run_id"]
     # Step 0 has a 50s XLA/JIT compile spike; steps 10->20->30 run at 1.0 step/s.
     post(
         ingest,
         "/ingest/batch",
-        run_kind="attempt",
+        run_kind="run",
         run_id=a1,
         events=[
             {"type": "metrics", "step": 0, "wall_time": 1000.0, "values": {"train/loss": 2.0}},
@@ -1084,7 +1084,7 @@ seeds: [0, 1, 2]
         ],
     )
 
-    # Experiment B: no total_steps (2 trials: 1 done 100s, 1 running 40s -> trial_avg ETA ~60s) on cluster-b
+    # Experiment B: no total_steps (2 runs: 1 done 100s, 1 running 40s -> trial_avg ETA ~60s) on cluster-b
     eid_b = post(ui, "/experiments", raw_yaml=SPEC)["experiment_id"]
     b0 = post(
         ingest,
@@ -1092,11 +1092,11 @@ seeds: [0, 1, 2]
         experiment_id=eid_b,
         worker_id="cluster-b-w0",
         provenance={"cluster": "cluster-b", "host": "gpu01"},
-    )["attempt_id"]
-    post(ingest, "/agent/complete", attempt_id=b0, status="completed", objective_value=1.2)
+    )["run_id"]
+    post(ingest, "/agent/complete", run_id=b0, status="completed", objective_value=1.2)
     with db.transaction(write=True) as conn:
         conn.execute(
-            "UPDATE attempts SET started_at=?, finished_at=? WHERE id=?",
+            "UPDATE runs SET started_at=?, finished_at=? WHERE id=?",
             (iso_ago(700), iso_ago(600), b0),
         )
     b1 = post(
@@ -1105,9 +1105,9 @@ seeds: [0, 1, 2]
         experiment_id=eid_b,
         worker_id="cluster-b-w1",
         provenance={"cluster": "cluster-b", "host": "gpu02"},
-    )["attempt_id"]
+    )["run_id"]
     with db.transaction(write=True) as conn:
-        conn.execute("UPDATE attempts SET started_at=? WHERE id=?", (iso_ago(40), b1))
+        conn.execute("UPDATE runs SET started_at=? WHERE id=?", (iso_ago(40), b1))
 
     # Experiment C: recently finished experiment on unregistered cluster "cluster-c"
     eid_c = post(ui, "/experiments", raw_yaml=SPEC.replace("[4, 8]", "[4]"))["experiment_id"]
@@ -1117,19 +1117,19 @@ seeds: [0, 1, 2]
         experiment_id=eid_c,
         worker_id="gh200-1",
         provenance={"cluster": "cluster-c", "host": "nid001"},
-    )["attempt_id"]
-    post(ingest, "/agent/complete", attempt_id=c0, status="completed", objective_value=0.5)
+    )["run_id"]
+    post(ingest, "/agent/complete", run_id=c0, status="completed", objective_value=0.5)
     with db.transaction(write=True) as conn:
         conn.execute(
-            "UPDATE attempts SET started_at=?, finished_at=? WHERE id=?",
+            "UPDATE runs SET started_at=?, finished_at=? WHERE id=?",
             (iso_ago(660), iso_ago(600), c0),
         )
 
     data = ui.get(f"{API}/active/experiments?recent_hours=24").json()
     assert data["summary"]["running_experiments"] == 2
     assert data["summary"]["recently_finished_experiments"] == 1
-    assert data["summary"]["running_attempts"] == 2
-    assert data["summary"]["recently_finished_attempts"] == 3
+    assert data["summary"]["running_runs"] == 2
+    assert data["summary"]["recently_finished_runs"] == 3
     assert data["summary"]["registered_clusters"] == 2
     assert data["summary"]["active_clusters"] == 2
 
@@ -1178,10 +1178,10 @@ seeds: [0, 1, 2]
     only_cluster_b = ui.get(f"{API}/active/experiments?cluster=cluster-b").json()
     assert [e["id"] for e in only_cluster_b["experiments"]] == [eid_b]
 
-    # Backward compatibility: /api/v1/active retains original exact shape
+    # /api/v1/active returns runs + dev_runs
     legacy = ui.get(f"{API}/active").json()
-    assert set(legacy.keys()) == {"attempts", "dev_runs"}
-    assert len(legacy["attempts"]) == 2
+    assert set(legacy.keys()) == {"runs", "dev_runs"}
+    assert len(legacy["runs"]) == 2
 
 
 def test_active_experiments_ignores_mismatched_kwarg_total_steps(db):
@@ -1192,10 +1192,10 @@ kwargs: {epochs: 5}
 seeds: [0]
 """
     eid = db.create_experiment(spec)["experiment_id"]
-    aid = db.lease(eid, "worker")["attempt_id"]
+    rid = db.lease(eid, "worker")["run_id"]
     db.ingest_batch(
-        "attempt",
-        aid,
+        "run",
+        rid,
         [
             {"type": "metrics", "step": 10, "wall_time": 100.0, "values": {"loss": 1.0}},
             {"type": "metrics", "step": 50, "wall_time": 140.0, "values": {"loss": 0.5}},
@@ -1299,10 +1299,10 @@ sweep:
 """
     eid = post(ui, "/experiments", raw_yaml=oat_spec)["experiment_id"]
     exp = ui.get(f"{API}/experiments/{eid}").json()
-    arm_by_lr = {a["resolved_kwargs"]["lr"]: a["id"] for a in exp["arms"]}
-    base_id = arm_by_lr[0.001]
-    good_id = arm_by_lr[0.003]
-    bad_id = arm_by_lr[0.0001]
+    method_by_lr = {m["resolved_kwargs"]["lr"]: m["id"] for m in exp["methods"]}
+    base_id = method_by_lr[0.001]
+    good_id = method_by_lr[0.003]
+    bad_id = method_by_lr[0.0001]
 
     while True:
         lease = post(ingest, "/agent/lease", experiment_id=eid, worker_id="w")
@@ -1310,7 +1310,7 @@ sweep:
             break
         lr = lease["kwargs"]["lr"]
         seed = lease["seed"]
-        aid = lease["attempt_id"]
+        rid = lease["run_id"]
         offset = 0.0 if lr == 0.001 else (5.0 if lr == 0.003 else -4.0)
         # Noisy final step vs clean tail mean (steps 0..9)
         events = []
@@ -1334,18 +1334,18 @@ sweep:
                 "scores": ep_scores,
             }
         )
-        post(ingest, "/ingest/batch", run_kind="attempt", run_id=aid, events=events)
-        post(ingest, "/agent/complete", attempt_id=aid, status="completed", objective_value=events[-2]["values"]["eval/return"])
+        post(ingest, "/ingest/batch", run_kind="run", run_id=rid, events=events)
+        post(ingest, "/agent/complete", run_id=rid, status="completed", objective_value=events[-2]["values"]["eval/return"])
 
     res = ui.get(f"{API}/experiments/{eid}/results").json()
-    assert res["reference_arm_id"] == base_id
+    assert res["reference_method_id"] == base_id
     assert res["has_eval_samples"] is True
     assert res["params"]["correction"] == "holm"
-    by_arm = {r["arm_id"]: r for r in res["rows"]}
-    assert by_arm[good_id]["comparisons"]["eval/return"]["verdict"] == "better"
-    assert by_arm[bad_id]["comparisons"]["eval/return"]["verdict"] == "worse"
-    assert by_arm[good_id]["metrics"]["eval/return"]["iqm"] is not None
-    assert by_arm[good_id]["metrics"]["eval/return"]["eval"]["seed_variance_share"] > 0.9
+    by_method = {r["method_id"]: r for r in res["rows"]}
+    assert by_method[good_id]["comparisons"]["eval/return"]["verdict"] == "better"
+    assert by_method[bad_id]["comparisons"]["eval/return"]["verdict"] == "worse"
+    assert by_method[good_id]["metrics"]["eval/return"]["iqm"] is not None
+    assert by_method[good_id]["metrics"]["eval/return"]["eval"]["seed_variance_share"] > 0.9
     assert res["headline"]["better"] == 1 and res["headline"]["worse"] == 1
 
     # Tail 10% reduction and CSV export
@@ -1363,16 +1363,16 @@ sweep:
     iqm_curves = ui.get(f"{API}/experiments/{eid}/metrics?aggregate=iqm_ci").json()
     assert len(iqm_curves["series"]["eval/return"]) == 3
     delta_curves = ui.get(
-        f"{API}/experiments/{eid}/metrics?aggregate=mean_ci&reference_arm_id={base_id}"
+        f"{API}/experiments/{eid}/metrics?aggregate=mean_ci&reference_method_id={base_id}"
     ).json()
-    assert delta_curves["reference_arm_id"] == base_id
+    assert delta_curves["reference_method_id"] == base_id
     assert len(delta_curves["series"]["eval/return"]) == 2
-    by_delta_arm = {s["arm_id"]: s for s in delta_curves["series"]["eval/return"]}
-    assert by_delta_arm[good_id]["paired"] is True
-    assert by_delta_arm[good_id]["y"][-1] == pytest.approx(5.0)
-    assert by_delta_arm[bad_id]["y"][-1] == pytest.approx(-4.0)
+    by_delta_method = {s["method_id"]: s for s in delta_curves["series"]["eval/return"]}
+    assert by_delta_method[good_id]["paired"] is True
+    assert by_delta_method[good_id]["y"][-1] == pytest.approx(5.0)
+    assert by_delta_method[bad_id]["y"][-1] == pytest.approx(-4.0)
 
-    # 2. Random sweep (no is_baseline) defaults to reference_arm_id=None until explicitly chosen
+    # 2. Random sweep (no is_baseline) defaults to reference_method_id=None until explicitly chosen
     rand_spec = """project: stats-test
 experiment: rand-no-ref
 entrypoint: pkg.train:main
@@ -1386,10 +1386,10 @@ sweep:
 """
     rid = post(ui, "/experiments", raw_yaml=rand_spec)["experiment_id"]
     rand_res = ui.get(f"{API}/experiments/{rid}/results").json()
-    assert rand_res["reference_arm_id"] is None
-    first_arm = rand_res["rows"][0]["arm_id"]
-    rand_with_ref = ui.get(f"{API}/experiments/{rid}/results?reference={first_arm}").json()
-    assert rand_with_ref["reference_arm_id"] == first_arm
+    assert rand_res["reference_method_id"] is None
+    first_method = rand_res["rows"][0]["method_id"]
+    rand_with_ref = ui.get(f"{API}/experiments/{rid}/results?reference={first_method}").json()
+    assert rand_with_ref["reference_method_id"] == first_method
 
     # 3. Dev run eval_samples returns Wilson CI and cleans up on delete
     dev_id = post(ingest, "/ingest/dev/start", project="stats-test", name="eval-dev")["dev_run_id"]
@@ -1419,3 +1419,430 @@ sweep:
     assert ui.delete(f"{API}/dev/{dev_id}").json() == {"deleted": 1}
     with db.transaction() as conn:
         assert conn.execute("SELECT count(*) FROM eval_samples WHERE run_id=?", (dev_id,)).fetchone()[0] == 0
+
+
+def test_v1_to_v2_database_migration(tmp_path):
+    import sqlite3
+
+    from wald.server.chunks import encode_scores
+
+    path = tmp_path / "v1_legacy.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE experiments (
+            id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL,
+            status TEXT NOT NULL, sweep_method TEXT, entrypoint TEXT, metric_name TEXT, metric_goal TEXT,
+            raw_yaml TEXT, base_kwargs_json TEXT, varying_keys_json TEXT, seeds_json TEXT,
+            sweep_spec_json TEXT, provenance_json TEXT, created_at TEXT, updated_at TEXT,
+            seed_kwarg TEXT, hypothesis TEXT, hypothesis_status TEXT
+        );
+        CREATE TABLE arms (
+            id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, arm_index INTEGER, label TEXT,
+            varying_kwargs_json TEXT, resolved_kwargs_json TEXT, is_baseline INTEGER, oat_factor TEXT
+        );
+        CREATE TABLE trials (
+            id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, arm_id TEXT NOT NULL,
+            trial_index INTEGER, seed INTEGER, status TEXT, summary_json TEXT DEFAULT '{}',
+            objective_value REAL, latest_attempt_id TEXT
+        );
+        CREATE TABLE attempts (
+            id TEXT PRIMARY KEY, trial_id TEXT NOT NULL, experiment_id TEXT NOT NULL,
+            attempt_number INTEGER, status TEXT, worker_id TEXT, lease_expires_at TEXT,
+            exit_code INTEGER, stderr_tail TEXT, provenance_json TEXT, summary_json TEXT DEFAULT '{}',
+            started_at TEXT, finished_at TEXT, updated_at TEXT
+        );
+        CREATE TABLE sweep_observations (
+            id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, arm_id TEXT NOT NULL,
+            params_json TEXT, objective REAL, status TEXT, rng_seed INTEGER,
+            created_at TEXT, attempt_id TEXT UNIQUE
+        );
+        CREATE TABLE dev_runs (
+            id TEXT PRIMARY KEY, project_id TEXT, name TEXT, status TEXT,
+            command_json TEXT, config_json TEXT, summary_json TEXT DEFAULT '{}',
+            provenance_json TEXT, exit_code INTEGER, stderr_tail TEXT, pinned INTEGER DEFAULT 0,
+            created_at TEXT, started_at TEXT, finished_at TEXT, expires_at TEXT,
+            last_activity_at TEXT, stale_lost INTEGER DEFAULT 0
+        );
+        CREATE TABLE clusters (
+            name TEXT PRIMARY KEY, health_url TEXT, poll_interval_seconds INTEGER NOT NULL DEFAULT 120,
+            status TEXT NOT NULL DEFAULT 'never_seen', last_checked_at TEXT, last_seen_at TEXT,
+            last_error TEXT, latency_ms REAL, created_at TEXT NOT NULL
+        );
+        CREATE TABLE metric_chunks (
+            id INTEGER PRIMARY KEY, run_kind TEXT NOT NULL CHECK(run_kind IN ('attempt','dev')),
+            run_id TEXT NOT NULL, metric_key TEXT NOT NULL, chunk_seq INTEGER NOT NULL, count INTEGER,
+            min_step REAL, max_step REAL, min_wall REAL, max_wall REAL, payload_zstd BLOB NOT NULL,
+            UNIQUE(run_kind,run_id,metric_key,chunk_seq)
+        );
+        CREATE TABLE ingest_streams (
+            run_kind TEXT NOT NULL, run_id TEXT NOT NULL, stream_id TEXT NOT NULL, ack_offset INTEGER NOT NULL,
+            PRIMARY KEY (run_kind, run_id, stream_id)
+        );
+        CREATE TABLE eval_samples (
+            id INTEGER PRIMARY KEY, run_kind TEXT NOT NULL CHECK(run_kind IN ('attempt','dev')),
+            run_id TEXT NOT NULL, metric_key TEXT NOT NULL, step REAL NOT NULL, wall_time REAL NOT NULL,
+            n INTEGER NOT NULL, mean REAL NOT NULL, std REAL, is_binary INTEGER NOT NULL DEFAULT 0,
+            k INTEGER, paired_items INTEGER NOT NULL DEFAULT 0, scores_zstd BLOB, item_ids_zstd BLOB,
+            UNIQUE(run_kind, run_id, metric_key, step)
+        );
+        """
+    )
+    now = "2026-12-28T12:00:00Z"
+    conn.execute("INSERT INTO projects VALUES ('prj_1', 'legacy', ?)", (now,))
+    conn.execute(
+        """INSERT INTO experiments VALUES
+           ('exp_1','prj_1','old-exp','running','single','pkg:fn','loss','minimize',
+            'project: legacy', '{"lr":0.01}', '[]', '[0,1]',
+            '{"method":"single","factors":{},"space":{},"n_samples":1,"rng_seed":0}',
+            '{}', ?, ?, 'seed', 'old hyp', 'validated')""",
+        (now, now),
+    )
+    conn.execute(
+        "INSERT INTO arms VALUES ('arm_1','exp_1',0,'baseline','{}','{\"lr\":0.01}',1,NULL)"
+    )
+    conn.execute(
+        """INSERT INTO trials VALUES
+           ('tr_0','exp_1','arm_1',0,0,'completed','{"loss":1.5}',1.5,'att_0b'),
+           ('tr_1','exp_1','arm_1',1,1,'pending','{}',NULL,NULL)"""
+    )
+    conn.execute(
+        """INSERT INTO attempts VALUES
+           ('att_0a','tr_0','exp_1',1,'preempted','w1',?,143,NULL,'{}','{}',?,?,?),
+           ('att_0b','tr_0','exp_1',2,'completed','w2',?,0,NULL,'{"git_sha":"abc123"}','{"loss":1.5}',?,?,?)""",
+        (now, now, now, now, now, now, now, now),
+    )
+    conn.execute(
+        "INSERT INTO sweep_observations VALUES ('obs_1','exp_1','arm_1','{}',1.5,'completed',0,?,'att_0b')",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO metric_chunks (run_kind,run_id,metric_key,chunk_seq,count,min_step,max_step,min_wall,max_wall,payload_zstd) VALUES ('attempt','att_0b','loss',0,1,0,0,1000,1000,?)",
+        (encode_chunk([(0.0, 1000.0, 1.5)]),),
+    )
+    conn.execute(
+        "INSERT INTO eval_samples (run_kind,run_id,metric_key,step,wall_time,n,mean,std,is_binary,k,paired_items,scores_zstd,item_ids_zstd) VALUES ('attempt','att_0b','loss',0,1000,2,1.5,0.5,0,NULL,0,?,NULL)",
+        (encode_scores([1.0, 2.0]),),
+    )
+    conn.execute("INSERT INTO ingest_streams VALUES ('attempt','att_0b','s1',42)")
+    conn.commit()
+    conn.close()
+
+    migrated = Database(path)
+    try:
+        exp = migrated.experiment("exp_1")
+        assert len(exp["methods"]) == 1
+        assert exp["methods"][0]["id"] == "arm_1"
+        assert exp["methods"][0]["pinned_seeds"] == [0, 1]
+        assert exp["progress"] == {"pending": 1, "running": 0, "completed": 1, "failed": 0}
+        assert exp["best_metric"] == pytest.approx(1.5)
+        assert exp["metric_keys"] == ["loss"]
+
+        res = migrated.results("exp_1")
+        assert res["has_eval_samples"] is True
+        assert res["rows"][0]["metrics"]["loss"]["mean"] == pytest.approx(1.5)
+        assert len(res["rows"][0]["runs"]) == 2
+        assert len(res["rows"][0]["runs"][0]["retries"]) == 1
+
+        # Pending seed 1 migrated cleanly and is leaseable!
+        lease = migrated.lease("exp_1", "worker-new")
+        assert lease["leased"] is True
+        assert lease["seed"] == 1 and lease["run_index"] == 1
+        migrated.complete(lease["run_id"], "completed", objective_value=1.0)
+        assert migrated.experiment("exp_1")["status"] == "completed"
+    finally:
+        migrated.close()
+
+
+def test_baseline_carry_over_option_b_snapshots_and_seed_sync(clients, db):
+    ingest, ui = clients
+    exp1_yaml = """project: research
+experiment: exp1-baseline
+entrypoint: pkg.train:main
+metric: { name: eval/return, goal: maximize }
+kwargs: { lr: 0.001, hidden: 256 }
+seeds: [0, 1]
+sweep: { method: single }
+"""
+    e1 = post(ui, "/experiments", raw_yaml=exp1_yaml)
+    eid1 = e1["experiment_id"]
+    assert e1["queued_run_count"] == 2 and e1["reused_run_count"] == 0
+
+    for val in (10.0, 11.0):
+        lease = post(ingest, "/agent/lease", experiment_id=eid1, worker_id="w1")
+        post(
+            ingest,
+            "/ingest/batch",
+            run_kind="run",
+            run_id=lease["run_id"],
+            events=[metric(0, **{"eval/return": val})],
+        )
+        post(ingest, "/agent/complete", run_id=lease["run_id"], status="completed", objective_value=val)
+
+    exp1_info = ui.get(f"{API}/experiments/{eid1}").json()
+    base_method_id = exp1_info["methods"][0]["id"]
+    assert exp1_info["status"] == "completed"
+
+    # Exp 2 carries over Exp 1's baseline, adds a new kwarg use_layernorm, and expands seeds to [0, 1, 2]
+    exp2_yaml = f"""project: research
+experiment: exp2-layernorm
+entrypoint: pkg.train:main
+metric: {{ name: eval/return, goal: maximize }}
+baseline_from: {eid1}
+kwargs: {{ lr: 0.001, hidden: 256, use_layernorm: false }}
+seeds: [0, 1, 2]
+sweep:
+  method: oat
+  factors:
+    use_layernorm: [true]
+"""
+    e2 = post(ui, "/experiments", raw_yaml=exp2_yaml)
+    eid2 = e2["experiment_id"]
+    assert e2["method_count"] == 2
+    assert e2["reused_run_count"] == 2  # seeds 0,1 on baseline reused!
+    assert e2["queued_run_count"] == 4  # seed 2 on baseline + seeds 0,1,2 on new method
+    assert e2["varying_keys"] == ["use_layernorm"]
+
+    # Complete the 4 newly queued runs in Exp 2
+    while True:
+        lease = post(ingest, "/agent/lease", experiment_id=eid2, worker_id="w2")
+        if not lease["leased"]:
+            break
+        is_ln = lease["kwargs"].get("use_layernorm", False)
+        val = (15.0 if is_ln else 12.0) + lease["seed"] * 0.5
+        post(
+            ingest,
+            "/ingest/batch",
+            run_kind="run",
+            run_id=lease["run_id"],
+            events=[metric(0, **{"eval/return": val})],
+        )
+        post(ingest, "/agent/complete", run_id=lease["run_id"], status="completed", objective_value=val)
+
+    # Exp 2 sees all 3 seeds for both methods, missing kwarg drift, and topped_up on carried baseline
+    res2 = ui.get(f"{API}/experiments/{eid2}/results").json()
+    assert res2["reference_method_id"] == base_method_id
+    by_m2 = {r["method_id"]: r for r in res2["rows"]}
+    assert by_m2[base_method_id]["metrics"]["eval/return"]["n"] == 3
+    assert by_m2[base_method_id]["carried_from_experiment_id"] == eid1
+    assert by_m2[base_method_id]["drift"]["config_missing_keys"] == ["use_layernorm"]
+    assert by_m2[base_method_id]["drift"]["topped_up"] is True
+
+    # Option B: Exp 1 stays IMMUTABLE at seeds [0, 1] (n=2), and advertises available_new_seeds=[2]
+    res1_before = ui.get(f"{API}/experiments/{eid1}/results").json()
+    row1_before = res1_before["rows"][0]
+    assert row1_before["pinned_seeds"] == [0, 1]
+    assert row1_before["metrics"]["eval/return"]["n"] == 2
+    assert row1_before["metrics"]["eval/return"]["mean"] == pytest.approx(10.5)
+    assert row1_before["available_new_seeds"] == [2]
+
+    # One-click Option B pull syncs seed 2 into Exp 1
+    pulled = post(ui, f"/experiments/{eid1}/methods/{base_method_id}/sync-seeds")
+    assert pulled["pulled_seeds"] == [2]
+    res1_after = ui.get(f"{API}/experiments/{eid1}/results").json()
+    row1_after = res1_after["rows"][0]
+    assert row1_after["pinned_seeds"] == [0, 1, 2]
+    assert row1_after["metrics"]["eval/return"]["n"] == 3
+    assert row1_after["available_new_seeds"] == []
+
+
+def test_archive_run_and_method_runs_exclusion_and_restore(clients, db):
+    ingest, ui = clients
+    spec = """project: arch-proj
+experiment: arch-exp
+entrypoint: pkg.train:main
+metric: { name: score, goal: maximize }
+kwargs: { lr: 0.001 }
+seeds: [0, 1, 2]
+sweep:
+  method: oat
+  factors:
+    lr: [0.003]
+"""
+    eid = post(ui, "/experiments", raw_yaml=spec)["experiment_id"]
+    # Lease and complete 5 runs; leave 1 pending to test skipping archived pending runs
+    completed_runs = []
+    for _ in range(5):
+        lease = post(ingest, "/agent/lease", experiment_id=eid, worker_id="w")
+        # Make seed 2 on baseline a huge corrupted outlier (-999)
+        is_base = lease["kwargs"]["lr"] == 0.001
+        val = -999.0 if (is_base and lease["seed"] == 2) else (10.0 if is_base else 15.0)
+        post(
+            ingest,
+            "/ingest/batch",
+            run_kind="run",
+            run_id=lease["run_id"],
+            events=[metric(0, score=val)],
+        )
+        post(ingest, "/agent/complete", run_id=lease["run_id"], status="completed", objective_value=val)
+        completed_runs.append((lease["method_id"], lease["seed"], lease["run_id"], is_base))
+
+    outlier_rid = next(rid for _, s, rid, is_b in completed_runs if is_b and s == 2)
+    base_mid = next(mid for mid, _, _, is_b in completed_runs if is_b)
+    alt_mid = next(mid for mid, _, _, is_b in completed_runs if not is_b)
+
+    # Archive single outlier Run
+    patched = ui.patch(f"{API}/runs/{outlier_rid}", json={"archived": True})
+    assert patched.status_code == 200 and patched.json()["archived"] is True
+
+    res = ui.get(f"{API}/experiments/{eid}/results").json()
+    assert res["archived_run_count"] == 1
+    by_m = {r["method_id"]: r for r in res["rows"]}
+    assert by_m[base_mid]["metrics"]["score"]["n"] == 2
+    assert by_m[base_mid]["metrics"]["score"]["mean"] == pytest.approx(10.0)
+    assert len(by_m[base_mid]["runs"]) == 2
+
+    res_inc = ui.get(f"{API}/experiments/{eid}/results?include_archived=true").json()
+    assert len(next(r for r in res_inc["rows"] if r["method_id"] == base_mid)["runs"]) == 3
+
+    # Archive all Runs of the alt method (including its pending seed 2!)
+    arch = post(
+        ui, f"/methods/{alt_mid}/runs/archive", archived=True, experiment_id=eid
+    )
+    assert arch["updated_count"] == 3
+    # Leasing must skip archived pending run!
+    assert post(ingest, "/agent/lease", experiment_id=eid, worker_id="w")["leased"] is False
+    # Active results fold away the fully-archived method
+    res_folded = ui.get(f"{API}/experiments/{eid}/results").json()
+    assert res_folded["archived_method_count"] == 1
+    assert [r["method_id"] for r in res_folded["rows"]] == [base_mid]
+
+    # Restore alt method's runs -> pending seed 2 becomes leaseable again!
+    post(ui, f"/methods/{alt_mid}/runs/archive", archived=False, experiment_id=eid)
+    lease_last = post(ingest, "/agent/lease", experiment_id=eid, worker_id="w")
+    assert lease_last["leased"] is True and lease_last["method_id"] == alt_mid and lease_last["seed"] == 2
+
+
+def test_code_diff_dirty_blob_hardware_drift_and_review(clients, db):
+    ingest, ui = clients
+    dirty_patch = "diff --git a/pkg/train.py b/pkg/train.py\n+x = 1\n"
+    exp1_yaml = """project: drift-proj
+experiment: e1
+entrypoint: pkg.train:main
+kwargs: { lr: 1e-3 }
+seeds: [0]
+"""
+    eid1 = post(ui, "/experiments", raw_yaml=exp1_yaml)["experiment_id"]
+    l1 = post(
+        ingest,
+        "/agent/lease",
+        experiment_id=eid1,
+        worker_id="w1",
+        provenance={
+            "git_sha": "aaa1111111",
+            "git_dirty": True,
+            "git_dirty_diff": dirty_patch,
+            "gpu_model": "A100",
+            "imported_files": ["pkg/train.py", "pkg/eval.py"],
+        },
+    )
+    post(ingest, "/agent/complete", run_id=l1["run_id"], status="completed", objective_value=1.0)
+
+    # Dirty diff stored in code_blobs, not raw provenance_json
+    e1_detail = ui.get(f"{API}/experiments/{eid1}").json()
+    run1_prov = e1_detail["runs"][0]["provenance"]
+    assert "git_dirty_diff" not in run1_prov
+    blob_sha = run1_prov["git_dirty_diff_sha256"]
+    assert ui.get(f"{API}/blobs/{blob_sha}").json()["content"] == dirty_patch
+    base_mid = e1_detail["methods"][0]["id"]
+
+    # Exp 2 carries over baseline with a client-side code_diff touching an imported file + runs on H200
+    exp2_yaml = f"""project: drift-proj
+experiment: e2
+entrypoint: pkg.train:main
+baseline_from: {eid1}
+kwargs: {{ lr: 1e-3 }}
+seeds: [0]
+sweep:
+  method: oat
+  factors: {{ lr: [3e-3] }}
+"""
+    uploaded_diff = {
+        "base_method_id": base_mid,
+        "base_sha": "aaa1111111",
+        "head_sha": "bbb2222222",
+        "changed_files": [
+            {"path": "pkg/eval.py", "status": "M", "imported_by_base": True},
+            {"path": "README.md", "status": "M", "imported_by_base": False},
+        ],
+        "diff_text": "diff --git a/pkg/eval.py b/pkg/eval.py\n-return 1\n+return 2\n",
+        "truncated": False,
+    }
+    eid2 = post(ui, "/experiments", raw_yaml=exp2_yaml, code_diffs=[uploaded_diff])["experiment_id"]
+    l2 = post(
+        ingest,
+        "/agent/lease",
+        experiment_id=eid2,
+        worker_id="w2",
+        provenance={"git_sha": "bbb2222222", "git_dirty": False, "gpu_model": "H200"},
+    )
+    post(ingest, "/agent/complete", run_id=l2["run_id"], status="completed", objective_value=2.0)
+
+    e2_detail = ui.get(f"{API}/experiments/{eid2}").json()
+    assert e2_detail["hardware_drift"] is True
+    assert e2_detail["gpu_models"] == ["A100", "H200"]
+    base_m = next(m for m in e2_detail["methods"] if m["id"] == base_mid)
+    assert base_m["drift"]["has_warning"] is True
+    assert base_m["drift"]["reviewed"] is False
+    assert base_m["drift"]["touched_imported_files"] == ["pkg/eval.py"]
+    diff_id = base_m["drift"]["diff_ids"][0]
+    diff_data = ui.get(f"{API}/diffs/{diff_id}").json()
+    assert "+return 2" in diff_data["diff_text"]
+
+    # Mark compatible via review endpoint
+    rev = post(ui, f"/experiments/{eid2}/methods/{base_mid}/drift/review", reviewed=True)
+    assert rev["reviewed"] is True
+    e2_after = ui.get(f"{API}/experiments/{eid2}").json()
+    base_after = next(m for m in e2_after["methods"] if m["id"] == base_mid)
+    assert base_after["drift"]["reviewed"] is True
+
+
+def test_attach_method_via_api_and_project_suggestions(clients, db):
+    ingest, ui = clients
+    e1 = post(
+        ui,
+        "/experiments",
+        raw_yaml="""project: sug
+experiment: exp-a
+entrypoint: pkg.train:main
+kwargs: { lr: 1e-3, hidden: 256 }
+seeds: [0, 1]
+""",
+    )["experiment_id"]
+    e2 = post(
+        ui,
+        "/experiments",
+        raw_yaml="""project: sug
+experiment: exp-b
+entrypoint: pkg.train:main
+kwargs: { lr: 3e-3, hidden: 256 }
+seeds: [0, 1]
+""",
+    )["experiment_id"]
+    e3 = post(
+        ui,
+        "/experiments",
+        raw_yaml="""project: sug
+experiment: exp-other
+entrypoint: other.mod:fn
+kwargs: { alpha: 5 }
+seeds: [0]
+""",
+    )["experiment_id"]
+    m1 = ui.get(f"{API}/experiments/{e1}").json()["methods"][0]["id"]
+    m3 = ui.get(f"{API}/experiments/{e3}").json()["methods"][0]["id"]
+
+    # Suggestions for exp-b rank exp-a's method above unrelated entrypoint exp-other
+    methods = ui.get(f"{API}/projects/sug/methods?experiment_id={e2}").json()["methods"]
+    unattached = [m for m in methods if not m["attached"]]
+    assert unattached[0]["id"] == m1
+    assert unattached[0]["suggestion_score"] > next(m for m in unattached if m["id"] == m3)["suggestion_score"]
+
+    # Attach m1 to exp-b as baseline
+    att = post(ui, f"/experiments/{e2}/methods", method_id=m1, is_baseline=True)
+    assert att["reused_run_count"] == 2
+    e2_info = ui.get(f"{API}/experiments/{e2}").json()
+    assert len(e2_info["methods"]) == 2
+    assert e2_info["varying_keys"] == ["lr"]
+    assert next(m for m in e2_info["methods"] if m["id"] == m1)["is_baseline"] is True

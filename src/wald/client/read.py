@@ -46,7 +46,7 @@ def format_results_table(
     rows: list[dict[str, Any]] = results.get("rows", [])
     target = metric_key or (results.get("metric") or {}).get("name")
     metric_keys: list[str] = [target] if target else list(results.get("metric_keys", []))
-    ref_id = results.get("reference_arm_id")
+    ref_id = results.get("reference_method_id")
     has_ref = bool(ref_id and target)
 
     def _cell_est(stat: dict[str, Any] | None) -> str:
@@ -82,14 +82,14 @@ def format_results_table(
             .replace("—", "--")
         )
 
-    headers = ["Arm", *varying, *metric_keys]
+    headers = ["Method", *varying, *metric_keys]
     if has_ref:
         headers.extend(["Δ vs Ref [CI]", "q", "Verdict"])
 
     body_rows: list[list[str]] = []
     for row in rows:
         label = row["label"]
-        if row["arm_id"] == ref_id:
+        if row["method_id"] == ref_id:
             label = f"{label} (ref)"
         cells = [
             label if fmt == "markdown" else _esc_latex(label),
@@ -107,7 +107,7 @@ def format_results_table(
                 text = f"**{text}**" if fmt == "markdown" else f"\\textbf{{{text}}}"
             cells.append(text)
         if has_ref and target:
-            if row["arm_id"] == ref_id:
+            if row["method_id"] == ref_id:
                 dash = "—" if fmt == "markdown" else "--"
                 cells.extend([dash, dash, "ref"])
             else:
@@ -170,6 +170,14 @@ class Client:
     def project(self, name: str) -> dict:
         return self._get(f"projects/{quote(name, safe='')}")
 
+    def methods(self, project_name: str, *, entrypoint: str | None = None) -> list[dict]:
+        return self._get(
+            f"projects/{quote(project_name, safe='')}/methods", entrypoint=entrypoint
+        )["methods"]
+
+    def method(self, method_id: str) -> dict:
+        return self._get(f"methods/{quote(method_id, safe='')}")
+
     def experiment(self, experiment_id: str) -> ExperimentClient:
         return ExperimentClient(self, experiment_id)
 
@@ -197,6 +205,7 @@ class ExperimentClient:
         reduction: str = "last",
         rope: float | None = None,
         scope: str = "auto",
+        include_archived: bool = False,
     ) -> dict:
         params: dict[str, Any] = {}
         if reference is not None:
@@ -215,6 +224,8 @@ class ExperimentClient:
             params["rope"] = rope
         if scope != "auto":
             params["scope"] = scope
+        if include_archived:
+            params["include_archived"] = "true"
         return self._client._get(f"{self._path}/results", **params)
 
     def compare(
@@ -229,6 +240,7 @@ class ExperimentClient:
         reduction: str = "last",
         rope: float | None = None,
         scope: str = "auto",
+        include_archived: bool = False,
         as_dataframe: bool = False,
     ) -> Any:
         res = self.results(
@@ -240,20 +252,21 @@ class ExperimentClient:
             reduction=reduction,
             rope=rope,
             scope=scope,
+            include_archived=include_archived,
         )
         key = metric or (res.get("metric") or {}).get("name")
         if not key and res.get("metric_keys"):
             key = res["metric_keys"][0]
-        ref_id = res.get("reference_arm_id")
+        ref_id = res.get("reference_method_id")
         records: list[dict[str, Any]] = []
         for row in res.get("rows", []):
             m = (row.get("metrics") or {}).get(key, {}) if key else {}
             c = (row.get("comparisons") or {}).get(key, {}) if key else {}
             ev = m.get("eval") or {}
             record: dict[str, Any] = {
-                "arm_id": row["arm_id"],
+                "method_id": row["method_id"],
                 "label": row["label"],
-                "is_reference": row["arm_id"] == ref_id,
+                "is_reference": row["method_id"] == ref_id,
                 **row.get("varying_kwargs", {}),
                 "metric": key,
                 "mean": m.get("mean"),
@@ -274,7 +287,7 @@ class ExperimentClient:
                 "prob_improvement": c.get("prob_improvement"),
                 "mde": c.get("mde"),
                 "seeds_for_80pct_power": c.get("seeds_for_80pct_power"),
-                "verdict": "reference" if row["arm_id"] == ref_id else c.get("verdict"),
+                "verdict": "reference" if row["method_id"] == ref_id else c.get("verdict"),
                 "scope_used": c.get("scope_used"),
                 "interim": c.get("interim"),
                 "seed_variance_share": ev.get("seed_variance_share"),
@@ -321,8 +334,9 @@ class ExperimentClient:
         ema: float = 0.0,
         *,
         ci_level: float = DEFAULT_CI_LEVEL,
-        reference_arm_id: str | None = None,
+        reference_method_id: str | None = None,
         paired: bool = True,
+        include_archived: bool = False,
     ) -> dict:
         params: dict[str, Any] = dict(
             keys=_csv(keys),
@@ -334,10 +348,12 @@ class ExperimentClient:
         )
         if ci_level != DEFAULT_CI_LEVEL:
             params["ci_level"] = ci_level
-        if reference_arm_id is not None:
-            params["reference_arm_id"] = reference_arm_id
+        if reference_method_id is not None:
+            params["reference_method_id"] = reference_method_id
             if not paired:
                 params["paired"] = _bool_str(paired)
+        if include_archived:
+            params["include_archived"] = "true"
         return self._client._get(f"{self._path}/metrics", **params)
 
     def to_records(

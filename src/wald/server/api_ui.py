@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, FastAPI, Query
 from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
@@ -22,7 +22,7 @@ from wald.types import (
     HypothesisStatus,
 )
 
-from .api_ingest import ExperimentRequest
+from .api_ingest import CodeDiffPayload, ExperimentRequest
 from .clusters import ClusterMonitor
 from .db import Database
 from .sse import SSEBroker
@@ -42,6 +42,44 @@ class Patch(BaseModel):
 class ExperimentPatch(BaseModel):
     hypothesis: str | None = None
     hypothesis_status: HypothesisStatus | None = None
+
+
+class AttachMethodBody(BaseModel):
+    method_id: str
+    is_baseline: bool = False
+    label: str | None = None
+    seeds: list[int] | None = None
+    carried_from_experiment_id: str | None = None
+    code_diff: CodeDiffPayload | None = None
+
+
+class ExperimentMethodPatch(BaseModel):
+    label: str | None = None
+    is_baseline: bool | None = None
+
+
+class SeedsBody(BaseModel):
+    seeds: list[int] = Field(min_length=1)
+    method_selector: str | None = None
+    code_diff: CodeDiffPayload | None = None
+
+
+class SyncSeedsBody(BaseModel):
+    seeds: list[int] | None = None
+
+
+class RunPatch(BaseModel):
+    archived: bool
+
+
+class ArchiveMethodRunsBody(BaseModel):
+    archived: bool = True
+    experiment_id: str | None = None
+    seeds: list[int] | None = None
+
+
+class ReviewBody(BaseModel):
+    reviewed: bool = True
 
 
 class ClusterCreate(BaseModel):
@@ -71,8 +109,9 @@ class ChartQuery(BaseModel):
 class ExperimentChartQuery(ChartQuery):
     aggregate: Literal["none", "mean_ci", "iqm_ci", "mean_std", "median_iqr"] = "none"
     include_failed: bool = False
+    include_archived: bool = False
     ci_level: Annotated[float, Query(ge=0.5, lt=1.0)] = DEFAULT_CI_LEVEL
-    reference_arm_id: str | None = None
+    reference_method_id: str | None = None
     paired: bool = True
 
 
@@ -85,6 +124,7 @@ class ResultsQuery(BaseModel):
     reduction: Literal["last", "tail_mean"] = "last"
     rope: Annotated[float | None, Query(ge=0.0)] = None
     scope: Literal["auto", "seeds", "eval", "hierarchical"] = "auto"
+    include_archived: bool = False
 
 
 def _csv_safe(value):
@@ -97,14 +137,14 @@ def _csv(results):
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     varying = results["varying_keys"]
-    has_ref = results.get("reference_arm_id") is not None
+    has_ref = results.get("reference_method_id") is not None
     metric_stats = ("mean", "std", "ci_low", "ci_high", "iqm", "n")
     cmp_stats = (
         ("delta", "delta_ci_low", "delta_ci_high", "p_value", "q_value", "prob_improvement", "verdict")
         if has_ref
         else ()
     )
-    headers = ["arm_id", "label", *varying]
+    headers = ["method_id", "label", *varying]
     for key in results["metric_keys"]:
         headers.extend(f"{key}_{s}" for s in metric_stats)
         headers.extend(f"{key}_{s}" for s in cmp_stats)
@@ -120,9 +160,9 @@ def _csv(results):
     }
     for row in results["rows"]:
         cells = [
-            row["arm_id"],
+            row["method_id"],
             row["label"],
-            *(row["varying_kwargs"][k] for k in varying),
+            *(row["varying_kwargs"].get(k) for k in varying),
         ]
         for key in results["metric_keys"]:
             m = row["metrics"].get(key, {})
@@ -154,6 +194,49 @@ def ui_router(db: Database, broker: SSEBroker, monitor: ClusterMonitor | None = 
     def project(project_name: str):
         return db.projects(project_name)
 
+    @router.get("/projects/{project_name}/methods")
+    def project_methods(
+        project_name: str,
+        entrypoint: str | None = None,
+        experiment_id: str | None = None,
+    ):
+        return {
+            "methods": db.list_project_methods(
+                project_name, entrypoint=entrypoint, experiment_id=experiment_id
+            )
+        }
+
+    @router.get("/projects/{project_name}/methods/resolve")
+    def resolve_method(
+        project_name: str, experiment: str | None = None, method: str | None = None
+    ):
+        return db.resolve_method_ref_info(project_name, experiment=experiment, method=method)
+
+    @router.get("/methods/{method_id}")
+    def method_detail(method_id: str):
+        return db.get_method(method_id)
+
+    @router.post("/methods/{method_id}/seeds")
+    def add_method_seeds(method_id: str, body: SeedsBody):
+        return db.add_seeds(
+            method_id,
+            body.seeds,
+            code_diff=body.code_diff.model_dump() if body.code_diff else None,
+        )
+
+    @router.post("/methods/{method_id}/runs/archive")
+    def archive_method_runs(method_id: str, body: ArchiveMethodRunsBody):
+        return db.archive_method_runs(
+            method_id,
+            archived=body.archived,
+            experiment_id=body.experiment_id,
+            seeds=body.seeds,
+        )
+
+    @router.patch("/runs/{run_id}")
+    def patch_run(run_id: str, body: RunPatch):
+        return db.archive_run(run_id, archived=body.archived)
+
     @router.post("/experiments")
     def create(body: ExperimentRequest):
         return db.create_experiment(**body.model_dump())
@@ -166,6 +249,62 @@ def ui_router(db: Database, broker: SSEBroker, monitor: ClusterMonitor | None = 
     def patch_experiment(experiment_id: str, body: ExperimentPatch):
         fields = {key: getattr(body, key) for key in body.model_fields_set}
         return db.update_experiment(experiment_id, **fields)
+
+    @router.post("/experiments/{experiment_id}/methods")
+    def attach_method(experiment_id: str, body: AttachMethodBody):
+        return db.attach_method_to_experiment(
+            experiment_id,
+            body.method_id,
+            is_baseline=body.is_baseline,
+            label=body.label,
+            seeds=body.seeds,
+            carried_from_experiment_id=body.carried_from_experiment_id,
+            code_diff=body.code_diff.model_dump() if body.code_diff else None,
+        )
+
+    @router.patch("/experiments/{experiment_id}/methods/{method_id}")
+    def patch_experiment_method(
+        experiment_id: str, method_id: str, body: ExperimentMethodPatch
+    ):
+        fields = {key: getattr(body, key) for key in body.model_fields_set}
+        return db.update_experiment_method(experiment_id, method_id, **fields)
+
+    @router.post("/experiments/{experiment_id}/seeds")
+    def add_experiment_seeds(experiment_id: str, body: SeedsBody):
+        return db.add_seeds(
+            experiment_id,
+            body.seeds,
+            method_selector=body.method_selector,
+            code_diff=body.code_diff.model_dump() if body.code_diff else None,
+        )
+
+    @router.post("/experiments/{experiment_id}/methods/{method_id}/sync-seeds")
+    def sync_method_seeds(
+        experiment_id: str, method_id: str, body: SyncSeedsBody | None = None
+    ):
+        return db.sync_experiment_method_seeds(
+            experiment_id, method_id, seeds=body.seeds if body else None
+        )
+
+    @router.post("/experiments/{experiment_id}/methods/{method_id}/drift/review")
+    def review_method_drift(
+        experiment_id: str, method_id: str, body: ReviewBody | None = None
+    ):
+        return db.review_method_drift(
+            experiment_id, method_id, reviewed=body.reviewed if body else True
+        )
+
+    @router.get("/diffs/{diff_id}")
+    def get_diff(diff_id: str):
+        return db.get_code_diff(diff_id)
+
+    @router.patch("/diffs/{diff_id}")
+    def patch_diff(diff_id: str, body: ReviewBody):
+        return db.review_code_diff(diff_id, reviewed=body.reviewed)
+
+    @router.get("/blobs/{sha256}")
+    def get_blob(sha256: str):
+        return db.get_code_blob(sha256)
 
     @router.get("/experiments/{experiment_id}/metrics")
     def metrics(experiment_id: str, query: Annotated[ExperimentChartQuery, Query()]):

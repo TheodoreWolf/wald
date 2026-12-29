@@ -5,18 +5,18 @@ import pytest
 from wald.spec import (
     SpecValidationError,
     build_strategy,
-    generate_arms,
+    generate_methods,
     parse_experiment_yaml,
     validate_entrypoint_kwargs,
 )
-from wald.types import MetricGoal, SweepMethod
+from wald.types import MethodRef, MetricGoal, SweepMethod
 
 
 def sample_train(lr: float, hidden_dim: int, clip_eps: float = 0.2, seed: int = 0) -> float:
     return lr * hidden_dim + clip_eps + seed
 
 
-def test_parse_oat_and_generate_arms() -> None:
+def test_parse_oat_and_generate_methods() -> None:
     raw = """
 project: my-project
 experiment: ppo-lr-ablation
@@ -39,15 +39,15 @@ sweep:
     assert spec.metric is not None
     assert spec.metric.goal is MetricGoal.MAXIMIZE
 
-    arms = generate_arms(spec)
-    # baseline + 2 non-baseline lr values + 2 clip_eps values = 5 arms
-    assert len(arms) == 5
-    assert arms[0].is_baseline is True
-    assert arms[0].label == "baseline"
-    assert arms[1].oat_factor == "clip_eps"
-    assert {a.oat_factor for a in arms[1:]} == {"lr", "clip_eps"}
+    methods = generate_methods(spec)
+    # baseline + 2 non-baseline lr values + 2 clip_eps values = 5 methods
+    assert len(methods) == 5
+    assert methods[0].is_baseline is True
+    assert methods[0].label == "baseline"
+    assert methods[1].oat_factor == "clip_eps"
+    assert {m.oat_factor for m in methods[1:]} == {"lr", "clip_eps"}
 
-    fn = validate_entrypoint_kwargs(spec, arms)
+    fn = validate_entrypoint_kwargs(spec, methods)
     assert fn is sample_train
 
 
@@ -89,8 +89,8 @@ sweep:
     clip_eps: [0.1, 0.2]
 """
     grid_spec = parse_experiment_yaml(grid_yaml)
-    grid_arms = generate_arms(grid_spec)
-    assert len(grid_arms) == 4
+    grid_methods = generate_methods(grid_spec)
+    assert len(grid_methods) == 4
     assert build_strategy(grid_spec).varying_keys() == ["clip_eps", "lr"]
 
     rand_yaml = """
@@ -108,14 +108,14 @@ sweep:
     hidden_dim: [32, 64, 128]
 """
     rand_spec = parse_experiment_yaml(rand_yaml)
-    a1 = generate_arms(rand_spec)
-    a2 = generate_arms(rand_spec)
+    a1 = generate_methods(rand_spec)
+    a2 = generate_methods(rand_spec)
     assert a1 == a2
     assert len(a1) == 6
-    for arm in a1:
-        assert 1e-5 <= arm.resolved_kwargs["lr"] <= 1e-2
-        assert arm.resolved_kwargs["hidden_dim"] in (32, 64, 128)
-        assert 0.1 <= arm.resolved_kwargs["clip_eps"] <= 0.5
+    for method in a1:
+        assert 1e-5 <= method.resolved_kwargs["lr"] <= 1e-2
+        assert method.resolved_kwargs["hidden_dim"] in (32, 64, 128)
+        assert 0.1 <= method.resolved_kwargs["clip_eps"] <= 0.5
     validate_entrypoint_kwargs(rand_spec, a1)
 
 
@@ -261,5 +261,52 @@ project: p
 experiment: bad-hyp
 hypothesis: [not, a, string]
 entrypoint: tests.test_spec:sample_train
+"""
+        )
+
+
+def test_parse_baseline_from_and_attach_methods() -> None:
+    s1 = parse_experiment_yaml(
+        """
+project: p
+experiment: carry-exp
+entrypoint: tests.test_spec:sample_train
+baseline_from: exp_abc123
+attach_methods:
+  - mth_999
+  - { experiment: exp_prev, method: lr=0.001 }
+kwargs: { hidden_dim: 64, lr: 1e-3 }
+sweep:
+  method: oat
+  factors:
+    lr: [3e-4]
+"""
+    )
+    assert s1.baseline_from == MethodRef(experiment="exp_abc123")
+    assert s1.attach_methods == (
+        MethodRef(method="mth_999"),
+        MethodRef(experiment="exp_prev", method="lr=0.001"),
+    )
+    validate_entrypoint_kwargs(s1)
+
+    s2 = parse_experiment_yaml(
+        """
+project: p
+experiment: carry-method
+entrypoint: tests.test_spec:sample_train
+baseline_from: mth_direct
+"""
+    )
+    assert s2.baseline_from == MethodRef(method="mth_direct")
+    # Single sweep with baseline_from skips baseline kwargs validation (uses carried-over kwargs)
+    validate_entrypoint_kwargs(s2)
+
+    with pytest.raises(SpecValidationError, match="baseline_from"):
+        parse_experiment_yaml(
+            """
+project: p
+experiment: bad
+entrypoint: tests.test_spec:sample_train
+baseline_from: {}
 """
         )

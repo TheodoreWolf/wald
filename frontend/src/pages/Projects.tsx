@@ -43,7 +43,7 @@ function ProjectCard({ project: p }: { project: Project }) {
     </Link>
     <div className="stats">
       <div><b>{p.experiment_count}</b>Experiments</div>
-      <div><b>{p.active_attempts}</b>Active attempts</div>
+      <div><b>{p.active_runs}</b>Active runs</div>
       <Link href={projectPath(p.name) + '?tab=dev'}><b>{p.active_dev_runs}</b>Active dev</Link>
     </div>
     <h4>Recent experiments</h4>

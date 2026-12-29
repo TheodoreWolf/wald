@@ -335,10 +335,10 @@ def test_probability_of_improvement_and_markdown_latex_formatting() -> None:
         "varying_keys": ["lr"],
         "metric": {"name": "eval/return", "goal": "maximize"},
         "metric_keys": ["eval/return"],
-        "reference_arm_id": "ref",
+        "reference_method_id": "ref",
         "rows": [
-            {"arm_id": "ref", "label": "baseline", "varying_kwargs": {"lr": 1e-4}, "metrics": {"eval/return": ref_m}, "comparisons": {}},
-            {"arm_id": "arm", "label": "lr=0.001", "varying_kwargs": {"lr": 1e-3}, "metrics": {"eval/return": arm_m}, "comparisons": {"eval/return": cmps["arm"]}},
+            {"method_id": "ref", "label": "baseline", "varying_kwargs": {"lr": 1e-4}, "metrics": {"eval/return": ref_m}, "comparisons": {}},
+            {"method_id": "arm", "label": "lr=0.001", "varying_kwargs": {"lr": 1e-3}, "metrics": {"eval/return": arm_m}, "comparisons": {"eval/return": cmps["arm"]}},
         ],
     }
     md = format_results_table(payload, fmt="markdown")

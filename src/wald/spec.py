@@ -15,8 +15,9 @@ from typing import Any
 import yaml
 
 from wald.types import (
-    ArmConfig,
     ExperimentSpec,
+    MethodConfig,
+    MethodRef,
     MetricGoal,
     MetricSpec,
     ParamSpace,
@@ -61,6 +62,8 @@ _TOP_LEVEL_KEYS = frozenset(
         "seeds",
         "seed_kwarg",
         "sweep",
+        "baseline_from",
+        "attach_methods",
     }
 )
 _SWEEP_KEYS = frozenset(
@@ -76,17 +79,53 @@ _SWEEP_KEYS = frozenset(
         "seed",
     }
 )
+_METHOD_REF_KEYS = frozenset({"experiment", "method"})
 
 
 def validate_project_name(name: str) -> str:
     cleaned = name.strip()
     if not cleaned:
         raise SpecValidationError("Project name must be non-empty.")
-    if "/" in cleaned or "\\" in cleaned or cleaned in (".", "..") or any(ord(c) < 32 for c in cleaned):
+    if (
+        "/" in cleaned
+        or "\\" in cleaned
+        or cleaned in (".", "..")
+        or any(ord(c) < 32 for c in cleaned)
+    ):
         raise SpecValidationError(
             f"Invalid project name '{cleaned}': must not contain '/', '\\\\', control characters, or be '.'/'..'."
         )
     return cleaned
+
+
+def _parse_method_ref(raw: Any, field_name: str) -> MethodRef:
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            raise SpecValidationError(f"'{field_name}' must not be empty.")
+        if cleaned.startswith("mth_") or cleaned.startswith("arm_"):
+            return MethodRef(method=cleaned)
+        return MethodRef(experiment=cleaned)
+    if isinstance(raw, dict):
+        unknown = sorted(str(k) for k in set(raw.keys()) - _METHOD_REF_KEYS)
+        if unknown:
+            raise SpecValidationError(
+                f"Unknown '{field_name}' key(s): {', '.join(unknown)}."
+            )
+        exp_raw = raw.get("experiment")
+        mth_raw = raw.get("method")
+        exp = str(exp_raw).strip() if exp_raw is not None else None
+        mth = str(mth_raw).strip() if mth_raw is not None else None
+        exp = exp or None
+        mth = mth or None
+        if exp is None and mth is None:
+            raise SpecValidationError(
+                f"'{field_name}' mapping requires 'experiment' and/or 'method'."
+            )
+        return MethodRef(experiment=exp, method=mth)
+    raise SpecValidationError(
+        f"'{field_name}' must be an experiment/method ID string or a {{experiment, method}} mapping."
+    )
 
 
 def _parse_metric(raw: Any) -> MetricSpec | None:
@@ -177,7 +216,9 @@ def _parse_sweep(raw: Any) -> SweepSpec:
     rng_seed = int(raw.get("rng_seed", raw.get("seed", 0)))
 
     if method is SweepMethod.SINGLE:
-        forbidden = [k for k in ("factors", "grid", "space", "parameters") if raw.get(k) is not None]
+        forbidden = [
+            k for k in ("factors", "grid", "space", "parameters") if raw.get(k) is not None
+        ]
         if forbidden:
             raise SpecValidationError(
                 f"Sweep method 'single' does not accept {', '.join(forbidden)}. "
@@ -282,7 +323,7 @@ def parse_experiment_yaml(raw_yaml: str) -> ExperimentSpec:
         and seeds_raw
         and all(isinstance(s, int) and not isinstance(s, bool) for s in seeds_raw)
     ):
-        seeds = tuple(seeds_raw)
+        seeds = tuple(dict.fromkeys(seeds_raw))
     else:
         raise SpecValidationError("'seeds' must be an int or a non-empty list of ints.")
 
@@ -291,6 +332,21 @@ def parse_experiment_yaml(raw_yaml: str) -> ExperimentSpec:
 
     metric = _parse_metric(data.get("metric"))
     sweep = _parse_sweep(data.get("sweep"))
+
+    baseline_from_raw = data.get("baseline_from")
+    baseline_from = (
+        _parse_method_ref(baseline_from_raw, "baseline_from")
+        if baseline_from_raw is not None
+        else None
+    )
+
+    attach_raw = data.get("attach_methods")
+    if attach_raw is None:
+        attach_methods: tuple[MethodRef, ...] = ()
+    elif isinstance(attach_raw, list):
+        attach_methods = tuple(_parse_method_ref(item, "attach_methods") for item in attach_raw)
+    else:
+        raise SpecValidationError("'attach_methods' must be a list of experiment/method references.")
 
     if seed_kwarg is not None:
         if seed_kwarg in kwargs:
@@ -313,6 +369,8 @@ def parse_experiment_yaml(raw_yaml: str) -> ExperimentSpec:
         sweep=sweep,
         seed_kwarg=seed_kwarg,
         hypothesis=hypothesis,
+        baseline_from=baseline_from,
+        attach_methods=attach_methods,
         raw_yaml=raw_yaml,
     )
 
@@ -360,9 +418,9 @@ def _inject_seed(kwargs: dict[str, Any], seed: int, seed_kwarg: str | None) -> d
 
 def validate_entrypoint_kwargs(
     spec: ExperimentSpec,
-    arms: list[ArmConfig] | None = None,
+    methods: list[MethodConfig] | None = None,
 ) -> Callable[..., Any]:
-    """Import entrypoint and validate every generated (arm, seed) kwargs dict via inspect.signature."""
+    """Import entrypoint and validate every generated (method, seed) kwargs dict via inspect.signature."""
     fn = resolve_entrypoint(spec.entrypoint)
     try:
         sig = inspect.signature(fn)
@@ -371,26 +429,29 @@ def validate_entrypoint_kwargs(
             f"Cannot inspect signature of entrypoint '{spec.entrypoint}': {exc}"
         ) from exc
 
-    arms_to_check = arms if arms is not None else generate_arms(spec)
-    for arm in arms_to_check:
+    methods_to_check = methods if methods is not None else generate_methods(spec)
+    for method in methods_to_check:
+        # When carrying over an existing baseline, that slot executes with the
+        # carried-over method's own kwargs (or reuses completed runs).
+        if spec.baseline_from is not None and method.is_baseline:
+            continue
         for seed in spec.seeds:
-            call_kwargs = _inject_seed(arm.resolved_kwargs, seed, spec.seed_kwarg)
-            # If the entrypoint does not accept seed_kwarg and has no **kwargs, allow omitting it only when user set seed_kwarg=None.
+            call_kwargs = _inject_seed(method.resolved_kwargs, seed, spec.seed_kwarg)
             try:
                 sig.bind(**call_kwargs)
             except TypeError as exc:
                 raise SpecValidationError(
                     f"Pre-flight signature check failed for entrypoint '{spec.entrypoint}' "
-                    f"on arm #{arm.index} ({arm.label}), seed={seed}: {exc}"
+                    f"on method #{method.index} ({method.label}), seed={seed}: {exc}"
                 ) from exc
     return fn
 
 
-def resolve_trial_kwargs(
-    spec: ExperimentSpec, arm: ArmConfig, seed: int
+def resolve_run_kwargs(
+    spec: ExperimentSpec, method: MethodConfig, seed: int
 ) -> dict[str, Any]:
-    """Return the exact kwargs passed to entrypoint(**kwargs) for a given arm and seed."""
-    return _inject_seed(arm.resolved_kwargs, seed, spec.seed_kwarg)
+    """Return the exact kwargs passed to entrypoint(**kwargs) for a given method and seed."""
+    return _inject_seed(method.resolved_kwargs, seed, spec.seed_kwarg)
 
 
 def _sample_param(rng: random.Random, space: ParamSpace) -> Any:
@@ -426,16 +487,16 @@ class SweepStrategy(ABC):
     """Minimal pluggable ask/tell interface for future adaptive/BO strategies."""
 
     @abstractmethod
-    def ask(self, n: int | None = None) -> list[ArmConfig]:
-        """Return up to ``n`` next ArmConfigs (or all remaining if ``n is None``)."""
+    def ask(self, n: int | None = None) -> list[MethodConfig]:
+        """Return up to ``n`` next MethodConfigs (or all remaining if ``n is None``)."""
 
     @abstractmethod
-    def tell(self, arm_id: str, objective: float) -> None:
-        """Record an observed objective value for a completed arm."""
+    def tell(self, method_id: str, objective: float) -> None:
+        """Record an observed objective value for a completed method."""
 
     @abstractmethod
     def is_done(self) -> bool:
-        """Return True when no further arms can be proposed."""
+        """Return True when no further methods can be proposed."""
 
     @abstractmethod
     def varying_keys(self) -> list[str]:
@@ -443,32 +504,32 @@ class SweepStrategy(ABC):
 
 
 class StaticSweepStrategy(SweepStrategy):
-    """Deterministic strategy backed by a pre-generated sequence of arms."""
+    """Deterministic strategy backed by a pre-generated sequence of methods."""
 
-    def __init__(self, arms: list[ArmConfig], varying: list[str]) -> None:
-        self._arms = list(arms)
+    def __init__(self, methods: list[MethodConfig], varying: list[str]) -> None:
+        self._methods = list(methods)
         self._varying = sorted(varying)
         self._cursor = 0
         self._observations: dict[str, float] = {}
 
-    def ask(self, n: int | None = None) -> list[ArmConfig]:
-        if self._cursor >= len(self._arms):
+    def ask(self, n: int | None = None) -> list[MethodConfig]:
+        if self._cursor >= len(self._methods):
             return []
         if n is None:
-            out = self._arms[self._cursor :]
-            self._cursor = len(self._arms)
+            out = self._methods[self._cursor :]
+            self._cursor = len(self._methods)
             return out
         if n <= 0:
             return []
-        out = self._arms[self._cursor : self._cursor + n]
+        out = self._methods[self._cursor : self._cursor + n]
         self._cursor += len(out)
         return out
 
-    def tell(self, arm_id: str, objective: float) -> None:
-        self._observations[arm_id] = objective
+    def tell(self, method_id: str, objective: float) -> None:
+        self._observations[method_id] = objective
 
     def is_done(self) -> bool:
-        return self._cursor >= len(self._arms)
+        return self._cursor >= len(self._methods)
 
     def varying_keys(self) -> list[str]:
         return list(self._varying)
@@ -480,7 +541,7 @@ def build_strategy(spec: ExperimentSpec) -> SweepStrategy:
     base = dict(spec.kwargs)
 
     if method is SweepMethod.SINGLE:
-        arm = ArmConfig(
+        cfg = MethodConfig(
             index=0,
             resolved_kwargs=dict(base),
             varying_kwargs={},
@@ -488,11 +549,11 @@ def build_strategy(spec: ExperimentSpec) -> SweepStrategy:
             is_baseline=True,
             oat_factor=None,
         )
-        return StaticSweepStrategy([arm], [])
+        return StaticSweepStrategy([cfg], [])
 
     if method is SweepMethod.OAT:
-        arms: list[ArmConfig] = [
-            ArmConfig(
+        configs: list[MethodConfig] = [
+            MethodConfig(
                 index=0,
                 resolved_kwargs=dict(base),
                 varying_kwargs={},
@@ -510,8 +571,8 @@ def build_strategy(spec: ExperimentSpec) -> SweepStrategy:
                 resolved = dict(base)
                 resolved[factor] = val
                 varying_kw = {factor: val}
-                arms.append(
-                    ArmConfig(
+                configs.append(
+                    MethodConfig(
                         index=idx,
                         resolved_kwargs=resolved,
                         varying_kwargs=varying_kw,
@@ -521,18 +582,18 @@ def build_strategy(spec: ExperimentSpec) -> SweepStrategy:
                     )
                 )
                 idx += 1
-        return StaticSweepStrategy(arms, varying)
+        return StaticSweepStrategy(configs, varying)
 
     if method is SweepMethod.GRID:
         varying = sorted(spec.sweep.factors.keys())
         value_lists = [spec.sweep.factors[k] for k in varying]
-        arms = []
+        configs = []
         for idx, combo in enumerate(itertools.product(*value_lists)):
             varying_kw = dict(zip(varying, combo, strict=True))
             resolved = dict(base)
             resolved.update(varying_kw)
-            arms.append(
-                ArmConfig(
+            configs.append(
+                MethodConfig(
                     index=idx,
                     resolved_kwargs=resolved,
                     varying_kwargs=varying_kw,
@@ -541,18 +602,18 @@ def build_strategy(spec: ExperimentSpec) -> SweepStrategy:
                     oat_factor=None,
                 )
             )
-        return StaticSweepStrategy(arms, varying)
+        return StaticSweepStrategy(configs, varying)
 
     if method is SweepMethod.RANDOM:
         varying = sorted(spec.sweep.space.keys())
         rng = random.Random(spec.sweep.rng_seed)
-        arms = []
+        configs = []
         for idx in range(spec.sweep.n_samples):
             varying_kw = {k: _sample_param(rng, spec.sweep.space[k]) for k in varying}
             resolved = dict(base)
             resolved.update(varying_kw)
-            arms.append(
-                ArmConfig(
+            configs.append(
+                MethodConfig(
                     index=idx,
                     resolved_kwargs=resolved,
                     varying_kwargs=varying_kw,
@@ -561,13 +622,13 @@ def build_strategy(spec: ExperimentSpec) -> SweepStrategy:
                     oat_factor=None,
                 )
             )
-        return StaticSweepStrategy(arms, varying)
+        return StaticSweepStrategy(configs, varying)
 
     raise SpecValidationError(f"Unsupported sweep method: {method}")
 
 
-def generate_arms(spec: ExperimentSpec) -> list[ArmConfig]:
-    """Return all deterministic ArmConfigs for an ExperimentSpec."""
+def generate_methods(spec: ExperimentSpec) -> list[MethodConfig]:
+    """Return all deterministic MethodConfigs for an ExperimentSpec."""
     return build_strategy(spec).ask(None)
 
 

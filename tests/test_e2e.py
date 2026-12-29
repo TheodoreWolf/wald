@@ -190,7 +190,7 @@ sweep:
         assert info["status"] == "completed"
         assert info["progress"]["completed"] == 6
         assert info["varying_keys"] == ["lr"]
-        assert len(info["arms"]) == 3
+        assert len(info["methods"]) == 3
 
         agg = exp_client.metrics(group="experiment", aggregate="mean_std")
         assert "train/loss" in agg["metric_keys"]
@@ -216,7 +216,7 @@ sweep:
 
         with urlopen(f"{ui_url}/api/v1/experiments/{exp_id}/results.csv", timeout=5) as resp:
             csv_text = resp.read().decode("utf-8")
-        assert "arm_id,label,lr," in csv_text
+        assert "method_id,label,lr," in csv_text
         assert "baseline" in csv_text
 
         # Read client tidy records
@@ -359,8 +359,8 @@ sweep:
 
         info = Client(ui_url).experiment(exp_id).info()
         assert info["status"] == "failed"
-        assert info["attempts"][0]["status"] == "oom"
-        assert "CUDA out of memory" in (info["attempts"][0]["stderr_tail"] or "")
+        assert info["runs"][0]["status"] == "oom"
+        assert "CUDA out of memory" in (info["runs"][0]["stderr_tail"] or "")
 
 
 def test_e2e_sse_live_events_and_static_spa_serving(
@@ -449,14 +449,14 @@ sweep:
             api_key=api_key,
         )
         assert lease["leased"] is True
-        attempt_id = lease["attempt_id"]
+        run_id = lease["run_id"]
 
         # Simulate server outage longer than the 1s lease with no competing worker.
         time.sleep(1.3)
 
         hb = request_json(
             f"{ingest_url}/api/v1/agent/heartbeat",
-            {"attempt_id": attempt_id, "worker_id": "worker-1", "lease_seconds": 10},
+            {"run_id": run_id, "worker_id": "worker-1", "lease_seconds": 10},
             api_key=api_key,
         )
         assert hb["ok"] is True
@@ -464,7 +464,7 @@ sweep:
         done = request_json(
             f"{ingest_url}/api/v1/agent/complete",
             {
-                "attempt_id": attempt_id,
+                "run_id": run_id,
                 "status": "completed",
                 "exit_code": 0,
                 "objective_value": 99.5,
@@ -472,7 +472,7 @@ sweep:
             api_key=api_key,
         )
         assert done["ok"] is True
-        assert done["trial_status"] == "completed"
+        assert done["run_status"] == "completed"
         info = Client(ui_url).experiment(exp_id).info()
         assert info["status"] == "completed"
         assert info["best_metric"] == pytest.approx(99.5)
@@ -768,6 +768,129 @@ sweep:
         assert "eval/acc" in md and "**" in md
         assert "\\begin{tabular}" in tex and "\\textbf{" in tex
 
-        delta_m = exp.metrics(keys=["eval/acc"], aggregate="mean_ci", reference_arm_id=ref_row["arm_id"])
+        delta_m = exp.metrics(keys=["eval/acc"], aggregate="mean_ci", reference_method_id=ref_row["method_id"])
         assert len(delta_m["series"]["eval/acc"]) == 1
         assert delta_m["series"]["eval/acc"][0]["y"][0] == pytest.approx(0.25)
+
+
+def test_e2e_baseline_carry_over_add_seeds_and_git_diff_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    mod_file = repo / "demo_train_mod.py"
+    mod_file.write_text(
+        """import wald
+def train(lr: float, bonus: float = 0.0, seed: int = 0) -> float:
+    score = 10.0 + lr * 100.0 + bonus + seed * 0.1
+    wald.log({"eval/score": score}, step=0)
+    return score
+""",
+        encoding="utf-8",
+    )
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", *args], cwd=str(repo), text=True, stderr=subprocess.DEVNULL
+        ).strip()
+
+    git("init")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    git("add", "demo_train_mod.py")
+    git("commit", "-m", "initial baseline")
+    sha1 = git("rev-parse", "HEAD")
+
+    monkeypatch.chdir(repo)
+    monkeypatch.syspath_prepend(str(repo))
+
+    with live_split_server(tmp_path) as (ui_url, ingest_url, api_key, _db):
+        monkeypatch.setenv("WALD_SERVER_URL", ui_url)
+        monkeypatch.setenv("WALD_INGEST_URL", ingest_url)
+        monkeypatch.setenv("WALD_API_KEY", api_key)
+        monkeypatch.setenv("WALD_DIR", str(tmp_path / "wal"))
+
+        # 1. Create & run baseline experiment at commit 1
+        y1 = repo / "exp1.yaml"
+        y1.write_text(
+            """project: git-e2e
+experiment: base-exp
+entrypoint: demo_train_mod:train
+metric: { name: eval/score, goal: maximize }
+kwargs: { lr: 0.01 }
+seeds: [0, 1]
+""",
+            encoding="utf-8",
+        )
+        assert cli_main(["create", str(y1)]) == 0
+        client = Client(ui_url)
+        exp1_id = client.project("git-e2e")["experiments"][0]["id"]
+        res1 = run_agent(
+            exp1_id, ingest_url=ingest_url, api_key=api_key, sample_interval=0.2, wal_dir=tmp_path / "wal"
+        )
+        assert len(res1) == 2 and all(r.status == "completed" for r in res1)
+
+        # Verify runtime-imported repo file was captured automatically!
+        e1_info = client.experiment(exp1_id).info()
+        base_mid = e1_info["methods"][0]["id"]
+        m_detail = client.method(base_mid)
+        assert m_detail["latest_git_sha"] == sha1
+        assert "demo_train_mod.py" in m_detail["imported_files"]
+
+        # 2. Modify imported file in commit 2 and carry over baseline via YAML
+        mod_file.write_text(
+            mod_file.read_text(encoding="utf-8").replace("10.0", "11.0"), encoding="utf-8"
+        )
+        git("add", "demo_train_mod.py")
+        git("commit", "-m", "bump score constant")
+        sha2 = git("rev-parse", "HEAD")
+
+        y2 = repo / "exp2.yaml"
+        y2.write_text(
+            f"""project: git-e2e
+experiment: bonus-exp
+entrypoint: demo_train_mod:train
+metric: {{ name: eval/score, goal: maximize }}
+baseline_from: {exp1_id}
+kwargs: {{ lr: 0.01, bonus: 0.0 }}
+seeds: [0, 1]
+sweep:
+  method: oat
+  factors:
+    bonus: [5.0]
+""",
+            encoding="utf-8",
+        )
+        capsys.readouterr()
+        assert cli_main(["create", str(y2)]) == 0
+        out = capsys.readouterr().out
+        assert "reused=2" in out and "queued=2" in out
+
+        exp2_id = next(e["id"] for e in client.project("git-e2e")["experiments"] if e["name"] == "bonus-exp")
+        # Agent only runs the 2 new method runs (baseline seeds 0,1 reused!)
+        res2 = run_agent(
+            exp2_id, ingest_url=ingest_url, api_key=api_key, sample_interval=0.2, wal_dir=tmp_path / "wal"
+        )
+        assert len(res2) == 2
+
+        e2_info = client.experiment(exp2_id).info()
+        base_m2 = next(m for m in e2_info["methods"] if m["id"] == base_mid)
+        assert "demo_train_mod.py" in base_m2["drift"]["touched_imported_files"]
+        assert base_m2["drift"]["diffs"][0]["base_sha"] == sha1
+        assert base_m2["drift"]["diffs"][0]["head_sha"] == sha2
+
+        # 3. Top up baseline via `wald add-seeds` + list via `wald methods`
+        assert cli_main(["add-seeds", exp2_id, "--method", "baseline", "--seeds", "2"]) == 0
+        res_topup = run_agent(
+            exp2_id, ingest_url=ingest_url, api_key=api_key, sample_interval=0.2, wal_dir=tmp_path / "wal"
+        )
+        assert len(res_topup) == 1
+
+        # Option B: exp1 stays at seeds [0, 1] and reports available_new_seeds=[2]
+        e1_after = client.experiment(exp1_id).info()
+        assert e1_after["methods"][0]["pinned_seeds"] == [0, 1]
+        assert e1_after["methods"][0]["available_new_seeds"] == [2]
+
+        capsys.readouterr()
+        assert cli_main(["methods", "git-e2e"]) == 0
+        assert base_mid in capsys.readouterr().out
