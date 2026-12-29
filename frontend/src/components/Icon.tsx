@@ -27,6 +27,9 @@ const paths = {
   moon: 'M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z',
   sun: 'M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5',
   settings: 'M10 2h4l.6 2.5 2.4 1.4 2.5-.7 2 3.5-1.9 1.8v3l1.9 1.8-2 3.5-2.5-.7-2.4 1.4L14 22h-4l-.6-2.5L7 18.1l-2.5.7-2-3.5 1.9-1.8v-3L2.5 8.7l2-3.5 2.5.7 2.4-1.4z M15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0',
+  alert: 'M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z M12 9v4 m0 4h.01',
+  archive: 'M21 8v13H3V8 M1 3h22v5H1z M10 12h4',
+  more: 'M12 6h.01 M12 12h.01 M12 18h.01',
 }
 export type SymbolName = keyof typeof paths
 export function Icon({ name, size = 16 }: { name: SymbolName; size?: number }) {

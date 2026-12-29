@@ -11,37 +11,18 @@ Shared contract between `wald.client`, `wald.runner`, `wald.server`, and `fronte
 | `WALD_API_KEY` | Bearer token for `/api/v1/ingest/*` and `/api/v1/agent/*` (`Authorization: Bearer <key>`) | unset |
 | `WALD_MODE` | Optional mode override: `dev` (route standalone `wald.log()` to Dev/Debug run), `offline` (local WAL only) | unset |
 | `WALD_DIR` | Local state & WAL directory | `~/.wald` |
-| `WALD_RUN_ID` | Internal: active `attempt_id` or `dev_run_id` injected into child subprocesses | unset |
-| `WALD_RUN_KIND` | Internal: `"attempt"` or `"dev"` | unset |
-| `WALD_EXPERIMENT_ID` | Internal: active experiment ID (when `WALD_RUN_KIND=attempt`) | unset |
-| `WALD_TRIAL_ID` | Internal: active trial ID (when `WALD_RUN_KIND=attempt`) | unset |
-| `WALD_ARM_ID` | Internal: active arm ID (when `WALD_RUN_KIND=attempt`) | unset |
+| `WALD_RUN_ID` | Internal: active `run_id` or `dev_run_id` injected into child subprocesses | unset |
+| `WALD_RUN_KIND` | Internal: `"run"` or `"dev"` | unset |
+| `WALD_EXPERIMENT_ID` | Internal: active experiment ID (when `WALD_RUN_KIND=run`) | unset |
+| `WALD_METHOD_ID` | Internal: active method ID (when `WALD_RUN_KIND=run`) | unset |
 | `WALD_PROJECT` | Internal: active project name | unset |
 | `WALD_WAL_PATH` | Internal: exact WAL file path for the current run | unset |
 
 ## 2. Metric Naming Conventions
 
 - **User metrics:** Arbitrary keys (e.g., `train/loss`, `eval/return`). Grouped in the dashboard Curves tab by prefix before `/`, or `metrics` if unprefixed.
-- **Tier 1 System Profiling (`sys/` prefix):**
-  - `sys/gpu/{idx}/sm_util` (%)
-  - `sys/gpu/{idx}/mem_bw_util` (%)
-  - `sys/gpu/{idx}/vram_proc_mb` (process-tree VRAM in MB)
-  - `sys/gpu/{idx}/vram_used_mb` (device used VRAM in MB)
-  - `sys/gpu/{idx}/vram_total_mb` (device total VRAM in MB)
-  - `sys/gpu/{idx}/power_w`, `sys/gpu/{idx}/power_limit_w` (W)
-  - `sys/gpu/{idx}/temp_c` (C)
-  - `sys/gpu/{idx}/throttle_mask` (int bitmask)
-  - `sys/gpu/{idx}/pcie_tx_mb_s`, `sys/gpu/{idx}/pcie_rx_mb_s` (MB/s)
-  - `sys/gpu/{idx}/nvlink_tx_mb_s`, `sys/gpu/{idx}/nvlink_rx_mb_s` (MB/s, optional)
-  - `sys/cpu/util_pct` (% normalized to allocated cgroup/Slurm cores)
-  - `sys/cpu/allocated_cores` (float)
-  - `sys/mem/rss_mb`, `sys/mem/peak_rss_mb`, `sys/mem/limit_mb` (MB)
-  - `sys/io/read_mb_s`, `sys/io/write_mb_s` (MB/s), `sys/io/iowait_pct` (%)
-- **Tier 2 Step & JIT Timing (`prof/` prefix):**
-  - `prof/section/{name}_ms` (ms)
-  - `prof/step_ms` (ms)
-  - `prof/steps_per_sec` (steps/s)
-  - `prof/jit_compile_ms` (ms; first-step compile spike tracked separately)
+- **Tier 1 System Profiling (`sys/` prefix):** GPU SM/mem-bw util, process-tree & device VRAM, power/limit, temp, throttle mask, PCIe/NVLink, CPU util/cores, RSS/peak/limit, disk/NFS IO.
+- **Tier 2 Step & JIT Timing (`prof/` prefix):** `prof/section/{name}_ms`, `prof/step_ms`, `prof/steps_per_sec`, `prof/jit_compile_ms`.
 - `group=experiment` excludes `sys/` and `prof/`; `group=system` includes only `sys/` and `prof/`; `group=all` includes everything.
 
 ## 3. Ingest + Agent Listener (Bearer Auth Required)
@@ -50,41 +31,36 @@ Mounts **only** `/api/v1/ingest/*` and `/api/v1/agent/*`. Every route requires `
 
 - `GET /api/v1/ingest/health` -> `{"ok": true, "role": "ingest"}`
 - `POST /api/v1/ingest/batch`
-  - Accepts JSON or `Content-Encoding: gzip` JSON (rejects compressed payloads > 16 MB or decompressed payloads > 64 MB with `413`):
+  - Accepts JSON or `Content-Encoding: gzip` JSON (rejects compressed > 16 MB or decompressed > 64 MB with `413`):
     ```json
     {
-      "run_id": "att_...",
-      "run_kind": "attempt",
-      "stream_id": "att_....child.1234",
+      "run_id": "run_...",
+      "run_kind": "run",
+      "stream_id": "run_....child.1234",
       "events": [
         {"type": "metrics", "step": 10, "wall_time": 1735410000.12, "wal_offset": 128, "values": {"train/loss": 0.42}},
         {"type": "eval_samples", "key": "eval/gsm8k", "step": 10, "wall_time": 1735410000.12, "wal_offset": 180, "n": 4, "mean": 0.75, "std": 0.5, "is_binary": true, "k": 3, "paired_items": true, "scores": [1, 0, 1, 1], "item_ids": ["q0", "q1", "q2", "q3"]},
         {"type": "summary", "wal_offset": 210, "values": {"eval/return": 15.2}},
         {"type": "status", "status": "completed", "exit_code": 0, "stderr_tail": null, "wall_time": 1735410100.0, "wal_offset": 320},
-        {"type": "provenance", "wal_offset": 440, "data": {"git_sha": "abc123", "git_dirty": false, "host": "n01"}}
+        {"type": "provenance", "wal_offset": 440, "data": {"git_sha": "abc123", "git_dirty": false, "imported_files": ["pkg/train.py"], "host": "n01"}}
       ]
     }
     ```
-  - Optional `stream_id` + per-event `wal_offset` enable idempotent at-least-once deduplication inside the ingest transaction (skipping any event with `wal_offset <= ack_offset` for `(run_kind, run_id, stream_id)`).
-  - Returns `{"accepted": 4, "skipped": 0, "run_id": "att_..."}`.
-- `POST /api/v1/ingest/dev/start`
-  - Body: `{"project": "optional", "name": "check-grad", "command": ["uv", "run", "python", "x.py"], "config": {}, "ttl_days": 14, "provenance": {}}`
-  - Returns `{"dev_run_id": "dev_...", "project": "optional", "expires_at": "2027-01-11T18:00:00Z"}`.
+  - Returns `{"accepted": 5, "skipped": 0, "run_id": "run_..."}`.
+- `POST /api/v1/ingest/dev/start` -> `{"dev_run_id": "dev_...", "project": "optional", "expires_at": "..."}`.
 - `POST /api/v1/agent/experiments`
-  - Body: `{"raw_yaml": "...", "provenance": {}}`
-  - Returns `{"experiment_id": "exp_...", "project": "...", "name": "...", "hypothesis": "...|null", "sweep_method": "oat", "arm_count": 5, "trial_count": 15, "varying_keys": ["lr", "clip_eps"]}`.
+  - Body: `{"raw_yaml": "...", "provenance": {}, "code_diffs": []}`
+  - Returns `{"experiment_id": "exp_...", "project": "...", "name": "...", "hypothesis": "...|null", "sweep_method": "oat", "method_count": 5, "run_count": 15, "queued_run_count": 12, "reused_run_count": 3, "varying_keys": ["lr", "clip_eps"]}`.
+- `GET /api/v1/agent/methods/resolve` -> query `project`, `experiment`, `method`; returns method provenance (`latest_git_sha`, `imported_files`) for client-side git diffing.
+- `GET /api/v1/agent/methods/{method_id}` -> method detail + provenance for client-side top-up diffing.
+- `POST /api/v1/agent/seeds` -> `{"target_id": "exp_...|mth_...", "seeds": [3, 4], "method_selector": null, "code_diff": null}`.
 - `POST /api/v1/agent/lease`
-  - Body: `{"experiment_id": "exp_...", "worker_id": "host-1234", "trial_index": null, "lease_seconds": 120, "provenance": {}}`
+  - Body: `{"experiment_id": "exp_...", "worker_id": "host-1234", "run_index": null, "lease_seconds": 120, "provenance": {}}`
   - Returns either:
-    - `{"leased": true, "experiment_id": "...", "project": "...", "arm_id": "...", "trial_id": "...", "trial_index": 0, "attempt_id": "att_...", "attempt_number": 1, "entrypoint": "pkg.train:main", "kwargs": {...}, "seed": 0, "metric": {"name": "eval/return", "goal": "maximize"}, "lease_expires_at": "..."}`
-    - `{"leased": false, "experiment_done": true, "pending_count": 0, "running_count": 0, "trial_status": "running|completed|failed"}` (`trial_status` is included when `trial_index` was specified; out-of-range `trial_index` returns `404`).
-  - Note: User checkpoint signal handlers invoked on `SIGTERM`/`SIGUSR1` must exit non-zero (e.g., `sys.exit(128 + signum)`) so a partial checkpointed run is recorded as `preempted` rather than `completed`.
-- `POST /api/v1/agent/heartbeat`
-  - Body: `{"attempt_id": "att_...", "worker_id": "host-1234", "lease_seconds": 120}`
-  - Returns `{"ok": true, "lease_expires_at": "..."}`.
-- `POST /api/v1/agent/complete`
-  - Body: `{"attempt_id": "att_...", "status": "completed", "exit_code": 0, "stderr_tail": null, "objective_value": 15.2}`
-  - Returns `{"ok": true, "trial_status": "completed", "experiment_status": "running"}`.
+    - `{"leased": true, "experiment_id": "...", "project": "...", "method_id": "mth_...", "run_id": "run_...", "run_index": 0, "retry_number": 1, "entrypoint": "pkg.train:main", "kwargs": {...}, "seed": 0, "metric": {"name": "eval/return", "goal": "maximize"}, "lease_expires_at": "..."}`
+    - `{"leased": false, "experiment_done": true, "pending_count": 0, "running_count": 0, "run_status": "running|completed|failed|archived"}` (`run_status` included when `run_index` was specified; out-of-range `run_index` returns `404`).
+- `POST /api/v1/agent/heartbeat` -> `{"run_id": "run_...", "worker_id": "host-1234", "lease_seconds": 120}` -> `{"ok": true, "lease_expires_at": "..."}`.
+- `POST /api/v1/agent/complete` -> `{"run_id": "run_...", "status": "completed", "exit_code": 0, "stderr_tail": null, "objective_value": 15.2}` -> `{"ok": true, "run_status": "completed", "experiment_status": "running"}`.
 
 ## 4. UI + Read/Manage Listener
 
@@ -92,29 +68,32 @@ Mounts `/api/v1/*` read/manage endpoints plus the static SPA at `/`. Does **not*
 
 - `GET /api/v1/health` -> `{"ok": true, "role": "ui", "version": "0.1.0"}`
 - `GET /api/v1/projects` -> `{"projects": [...]}`
-- `GET /api/v1/projects/{project_name}` -> project summary, `experiments` list (excludes dev runs), `dev_run_count`, `active_attempts`, `active_dev_runs`
-- `POST /api/v1/experiments` -> creates an Experiment from `{"raw_yaml": "...", "provenance": {}}`
-- `GET /api/v1/experiments/{experiment_id}` -> full experiment spec (including `hypothesis` and `hypothesis_status`), provenance, progress counts, best metric, arms, trials, attempts
-- `PATCH /api/v1/experiments/{experiment_id}` -> `{"hypothesis": "...|null", "hypothesis_status": "validated"|"inconclusive"|"false"|null}` (partial update; omitted fields are unchanged, explicit `null` clears)
+- `GET /api/v1/projects/{project_name}` -> project summary (`experiment_count`, `method_count`, `active_runs`, `dev_run_count`, `active_dev_runs`), `experiments` list
+- `GET /api/v1/projects/{project_name}/methods` -> query `entrypoint`, `experiment_id`; lists reusable project methods ranked by suggestion match
+- `GET /api/v1/projects/{project_name}/methods/resolve` -> query `experiment`, `method`; resolves a baseline/method reference
+- `GET /api/v1/methods/{method_id}` -> method detail, runs, referencing experiments, `latest_git_sha`, `imported_files`
+- `POST /api/v1/methods/{method_id}/seeds` -> `{"seeds": [...], "code_diff": null}` (Option B: existing experiments keep their seed snapshot until pulled)
+- `POST /api/v1/methods/{method_id}/runs/archive` -> `{"archived": true|false, "experiment_id": null, "seeds": null}` (archives/restores a collection of Runs)
+- `PATCH /api/v1/runs/{run_id}` -> `{"archived": true|false}` (archives/restores a single Run)
+- `POST /api/v1/experiments` -> creates an Experiment from `{"raw_yaml": "...", "provenance": {}, "code_diffs": []}`
+- `GET /api/v1/experiments/{experiment_id}` -> full experiment detail, `methods` (with Option B `pinned_seeds`, `available_new_seeds`, and `drift`), `runs`, `diffs`, `hardware_drift`, `metric_keys`
+- `PATCH /api/v1/experiments/{experiment_id}` -> `{"hypothesis": "...|null", "hypothesis_status": "validated"|"inconclusive"|"false"|null}`
+- `POST /api/v1/experiments/{experiment_id}/methods` -> attaches an existing `method_id` (`is_baseline`, `label`, `seeds`, `carried_from_experiment_id`, `code_diff`)
+- `PATCH /api/v1/experiments/{experiment_id}/methods/{method_id}` -> `{"label": "...|null", "is_baseline": true|false}`
+- `POST /api/v1/experiments/{experiment_id}/seeds` -> adds seeds to one or all methods in the experiment
+- `POST /api/v1/experiments/{experiment_id}/methods/{method_id}/sync-seeds` -> Option B: pulls newer seeds from the underlying Method into this Experiment's snapshot
+- `POST /api/v1/experiments/{experiment_id}/methods/{method_id}/drift/review` -> `{"reviewed": true|false}` marks code/config drift compatible
+- `GET /api/v1/diffs/{diff_id}` -> diff metadata + decompressed `diff_text`
+- `PATCH /api/v1/diffs/{diff_id}` -> `{"reviewed": true|false}`
+- `GET /api/v1/blobs/{sha256}` -> decompressed text of a deduplicated dirty diff / patch blob
 - `GET /api/v1/experiments/{experiment_id}/metrics`
-  - Query params: `keys` (CSV), `group` (`experiment` | `system` | `all`), `x_axis` (`step` | `wall_time`; `wall_time` is returned as elapsed seconds relative to each attempt's start time so sequential seeds overlay and aggregate cleanly), `aggregate` (`none` | `mean_ci` | `iqm_ci` | `mean_std` | `median_iqr`), `ci_level` (float `[0.5, 1.0)`, default `0.95`), `reference_arm_id` (optional arm ID to compute $\Delta(t) = \text{Arm}(t) - \text{Ref}(t)$ with paired/Welch $t$-CI), `paired` (bool, default `true`), `max_points` (int, default `800`), `ema` (float `[0, 1)`, default `0.0`), `include_failed` (bool, default `false`)
-  - Returns `{"experiment_id", "x_axis", "aggregate", "ci_level", "reference_arm_id", "metric_keys": [...], "series": {metric_key: [{id, arm_id, attempt_id, seed, label, is_baseline, oat_factor, n_seeds, n_at_x, paired, x, y, y_low, y_high}]}}`
+  - Query params: `keys`, `group`, `x_axis`, `aggregate`, `ci_level`, `reference_method_id`, `paired`, `max_points`, `ema`, `include_failed`, `include_archived`
 - `GET /api/v1/experiments/{experiment_id}/results`
-  - Query params: `reference` (arm ID or `"none"`; defaults to baseline arm when `is_baseline` exists, otherwise `null`), `paired` (bool, default `true`), `test` (`t` | `bootstrap` | `permutation`, default `t`), `correction` (`holm` | `bh` | `none`, default `holm`), `ci_level` (float `[0.5, 1.0)`, default `0.95`), `reduction` (`last` | `tail_mean`, default `last`), `rope` (optional non-negative float), `scope` (`auto` | `seeds` | `eval` | `hierarchical`, default `auto`)
-  - Returns arm-level CIs (Student-$t$, IQM bootstrap, Wilson/eval CIs, Seed vs. Eval variance decomposition), pairwise comparisons vs. reference ($\Delta$, CI, $p$, $q$, $P(\text{imp})$, MDE, estimated seeds for 80% power, verdict), headline summary, and per-trial/attempt breakdown
-- `GET /api/v1/experiments/{experiment_id}/results.csv` -> CSV download of results table (accepts the same query params as `/results`)
-- `GET /api/v1/experiments/{experiment_id}/export` -> clean long/tidy metric records (`{"experiment_id", "project", "name", "varying_keys", "rows": [...]}`) for Python read client
-- `GET /api/v1/dev` -> query params `project`, `status`, `include_expired` (default `false`); returns `{"dev_runs": [...]}`
-- `GET /api/v1/dev/{dev_run_id}` -> single dev run detail + `metric_keys` + `eval_stats` (Wilson / $t$ CIs when `wald.log_eval` was called)
-- `GET /api/v1/dev/{dev_run_id}/metrics` -> query params `keys`, `group`, `x_axis`, `max_points`, `ema`; returns same `series` shape
-- `PATCH /api/v1/dev/{dev_run_id}` -> `{"pinned": true|false, "name": "..."}`
-- `DELETE /api/v1/dev/{dev_run_id}` -> deletes single dev run + chunks
-- `POST /api/v1/dev/clear` -> `{"project": null, "include_pinned": false, "expired_only": false}` -> `{"deleted": <int>}`
-- `GET /api/v1/active` -> `{"attempts": [...], "dev_runs": [...]}`
-- `GET /api/v1/active/experiments` -> query params `recent_hours` (float, default `24`), `cluster` (optional); returns `{"checked_at", "recent_hours", "summary", "clusters", "experiments", "dev_runs"}` with per-cluster status, experiment attribution, per-run and per-experiment ETA estimates (`steps` / `progress` / `trial_avg` / `mixed`), and recently finished markers
-- `GET /api/v1/clusters` -> `{"clusters": [...]}`
-- `POST /api/v1/clusters` -> registers a cluster (`{"name", "health_url": null, "poll_interval_seconds": 120}`) and checks it immediately via HTTPS/DB telemetry
-- `PATCH /api/v1/clusters/{name}` -> updates `health_url` and/or `poll_interval_seconds`
-- `DELETE /api/v1/clusters/{name}` -> unregisters a cluster
-- `POST /api/v1/clusters/ping` -> optional `{"name": null, "recent_hours": 24}`; refreshes DB telemetry and probes optional HTTPS health URLs in parallel, publishing `clusters_updated` over SSE
-- `GET /api/v1/sse` -> optional `experiment_id`, `dev_run_id`, `project`; Server-Sent Events (`ping`, `metrics`, `run_status`, `experiment_updated`, `dev_updated`, `clusters_updated`)
+  - Query params: `reference`, `paired`, `test`, `correction`, `ci_level`, `reduction`, `rope`, `scope`, `include_archived`
+- `GET /api/v1/experiments/{experiment_id}/results.csv` -> CSV download of results table
+- `GET /api/v1/experiments/{experiment_id}/export` -> clean long/tidy metric records (`{"experiment_id", "project", "name", "varying_keys", "rows": [...]}`)
+- `GET /api/v1/dev`, `GET /api/v1/dev/{id}`, `GET /api/v1/dev/{id}/metrics`, `PATCH /api/v1/dev/{id}`, `DELETE /api/v1/dev/{id}`, `POST /api/v1/dev/clear`
+- `GET /api/v1/active` -> `{"runs": [...], "dev_runs": [...]}`
+- `GET /api/v1/active/experiments` -> cluster status, experiment attribution, per-run & per-experiment ETAs, recently finished markers
+- `GET /api/v1/clusters`, `POST /api/v1/clusters`, `PATCH /api/v1/clusters/{name}`, `DELETE /api/v1/clusters/{name}`, `POST /api/v1/clusters/ping`
+- `GET /api/v1/sse` -> optional `experiment_id`, `dev_run_id`, `project`

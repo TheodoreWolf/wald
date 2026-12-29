@@ -1,8 +1,10 @@
-"""Runner transport and local-first parent event log, independent of the SDK."""
+"""Runner transport, git provenance/diff capture, and local-first parent event log."""
 
 from __future__ import annotations
 
 import gzip
+import hashlib
+import importlib.metadata
 import json
 import os
 import platform
@@ -13,14 +15,17 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Iterable
 from contextlib import suppress
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
+from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from wald.runner.profiler import visible_gpus
+from wald.types import MAX_DIFF_BYTES
 
 NETWORK_ERRORS = (OSError, HTTPException, ValueError)
 
@@ -112,11 +117,12 @@ def send_batch(
             events.append(event)
     if not events:
         return offset
+    run_kind = "run" if meta["run_kind"] == "attempt" else meta["run_kind"]
     reply = request_json(
         f"{ingest_url.rstrip('/')}/api/v1/ingest/batch",
         {
             "run_id": meta["run_id"],
-            "run_kind": meta["run_kind"],
+            "run_kind": run_kind,
             "stream_id": meta["stream_id"],
             "events": events,
         },
@@ -137,17 +143,145 @@ def send_batch(
     return offset
 
 
-def _git(*args: str) -> str | None:
+def _git(*args: str, cwd: Path | None = None, timeout: float = 2.0) -> str | None:
     try:
         return subprocess.check_output(
-            ["git", *args], stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=2
+            ["git", *args],
+            cwd=str(cwd) if cwd is not None else None,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            timeout=timeout,
         ).strip()
     except (OSError, subprocess.SubprocessError):
         return None
 
 
-def collect_provenance() -> dict[str, Any]:
+def _git_raw(*args: str, cwd: Path | None = None, timeout: float = 4.0) -> str | None:
+    try:
+        return subprocess.check_output(
+            ["git", *args],
+            cwd=str(cwd) if cwd is not None else None,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def git_root(cwd: Path | None = None) -> Path | None:
+    top = _git("rev-parse", "--show-toplevel", cwd=cwd)
+    return Path(top).resolve() if top else None
+
+
+def _sanitize_remote(remote: str | None) -> str | None:
+    if not remote:
+        return None
+    if "://" in remote:
+        parts = urlsplit(remote)
+        netloc = parts.hostname or ""
+        if parts.port:
+            netloc = f"{netloc}:{parts.port}"
+        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    return remote
+
+
+def _env_fingerprint(repo_root: Path | None) -> str | None:
+    if repo_root is not None:
+        lock = repo_root / "uv.lock"
+        if lock.is_file():
+            with suppress(OSError):
+                return "uv.lock:" + hashlib.sha256(lock.read_bytes()).hexdigest()[:16]
+    parts: list[str] = []
+    for pkg in ("jax", "torch", "numpy", "scipy"):
+        with suppress(importlib.metadata.PackageNotFoundError, OSError):
+            parts.append(f"{pkg}={importlib.metadata.version(pkg)}")
+    return ",".join(parts) if parts else None
+
+
+_MAX_DIRTY_DIFF_BYTES = 32 * 1024
+
+
+def _truncate_diff(text: str | None, limit: int = MAX_DIFF_BYTES) -> tuple[str | None, bool]:
+    if not text:
+        return None, False
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= limit:
+        return text, False
+    clipped = raw[:limit].decode("utf-8", errors="ignore")
+    return clipped, True
+
+
+def compute_git_diff(
+    base_sha: str | None,
+    imported_files: Iterable[str] = (),
+    *,
+    cwd: Path | None = None,
+) -> dict[str, Any] | None:
+    """Compute a local client-side git diff from base_sha to HEAD (or dirty working tree)."""
+    if not base_sha:
+        return None
+    head_sha = _git("rev-parse", "HEAD", cwd=cwd)
+    dirty_str = _git("status", "--porcelain", cwd=cwd)
+    is_dirty = bool(dirty_str)
+    if head_sha is None:
+        return None
+    if head_sha == base_sha and not is_dirty:
+        return None
+
+    imported_set = {str(p).strip() for p in imported_files if p}
+    diff_args = [base_sha] if is_dirty else [f"{base_sha}..HEAD"]
+    name_status = _git_raw("diff", "--name-status", *diff_args, cwd=cwd)
+    if name_status is None:
+        # base_sha is unavailable in this local clone; still record the SHA pair.
+        return {
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "changed_files": [],
+            "diff_text": None,
+            "truncated": False,
+        }
+
+    changed_files: list[dict[str, Any]] = []
+    for line in name_status.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        status_code = parts[0][:1]
+        path = parts[-1].strip()
+        if not path:
+            continue
+        changed_files.append(
+            {
+                "path": path,
+                "status": status_code,
+                "imported_by_base": path in imported_set,
+            }
+        )
+    changed_files.sort(key=lambda item: (0 if item["imported_by_base"] else 1, item["path"]))
+
+    patch_raw = _git_raw("diff", *diff_args, cwd=cwd)
+    diff_text, truncated = _truncate_diff(patch_raw)
+    return {
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "changed_files": changed_files,
+        "diff_text": diff_text,
+        "truncated": truncated,
+    }
+
+
+def collect_provenance(*, include_dirty_diff: bool = True) -> dict[str, Any]:
+    sha = _git("rev-parse", "HEAD")
     dirty = _git("status", "--porcelain")
+    branch = _git("rev-parse", "--abbrev-ref", "HEAD") if sha else None
+    remote = _sanitize_remote(_git("remote", "get-url", "origin")) if sha else None
+    root = git_root() if sha else None
+    dirty_diff = None
+    if include_dirty_diff and dirty:
+        dirty_diff, _ = _truncate_diff(_git_raw("diff", "HEAD"), limit=_MAX_DIRTY_DIFF_BYTES)
     model = None
     with visible_gpus() as (nvml, devices):
         if devices:
@@ -155,9 +289,12 @@ def collect_provenance() -> dict[str, Any]:
                 model = nvml.nvmlDeviceGetName(next(iter(devices.values())))
                 if isinstance(model, bytes):
                     model = model.decode(errors="replace")
-    return {
-        "git_sha": _git("rev-parse", "HEAD"),
+    out: dict[str, Any] = {
+        "git_sha": sha,
         "git_dirty": bool(dirty) if dirty is not None else None,
+        "git_branch": branch,
+        "git_remote": remote,
+        "env_fingerprint": _env_fingerprint(root),
         "host": socket.gethostname(),
         "cluster": os.getenv("WALD_CLUSTER") or os.getenv("SLURM_CLUSTER_NAME"),
         "slurm_job_id": os.getenv("SLURM_JOB_ID"),
@@ -167,6 +304,9 @@ def collect_provenance() -> dict[str, Any]:
         "python_version": platform.python_version(),
         "platform": platform.platform(),
     }
+    if dirty_diff:
+        out["git_dirty_diff"] = dirty_diff
+    return out
 
 
 class ParentWAL:
@@ -248,7 +388,9 @@ class ParentWAL:
             except OSError as exc:
                 self._write_failed = True
                 if not self._warned_write:
-                    print(f"wald: warning: WAL append failed for {self.path}: {exc}", file=sys.stderr)
+                    print(
+                        f"wald: warning: WAL append failed for {self.path}: {exc}", file=sys.stderr
+                    )
                     self._warned_write = True
                 return
         self._wake.set()
@@ -287,7 +429,9 @@ class ParentWAL:
                 self._stream.close()
             except OSError as exc:
                 if not self._warned_write:
-                    print(f"wald: warning: WAL close failed for {self.path}: {exc}", file=sys.stderr)
+                    print(
+                        f"wald: warning: WAL close failed for {self.path}: {exc}", file=sys.stderr
+                    )
                     self._warned_write = True
                 raw = getattr(self._stream, "raw", None)
                 if raw is not None:

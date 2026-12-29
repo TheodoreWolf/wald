@@ -477,7 +477,7 @@ def _current() -> RunHandle:
             elif run_id := os.getenv("WALD_RUN_ID"):
                 _active = _make_run(
                     run_id,
-                    os.getenv("WALD_RUN_KIND") or RunKind.ATTEMPT,
+                    os.getenv("WALD_RUN_KIND") or RunKind.RUN,
                     _ingest_url(),
                     owned=False,
                     wal_path=os.getenv("WALD_WAL_PATH"),

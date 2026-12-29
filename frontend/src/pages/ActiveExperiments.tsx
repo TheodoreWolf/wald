@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import { refresh, useResource } from '../api/live'
 import type {
-  ActiveAttemptItem,
   ActiveDevItem,
   ActiveExperimentItem,
+  ActiveRunItem,
   ClusterOverview,
   ClusterStatus,
   EtaSource,
@@ -24,8 +24,8 @@ const CLUSTER_LABEL: Record<ClusterStatus, string> = {
 const ETA_SOURCE_LABEL: Record<EtaSource, string> = {
   steps: 'step rate',
   progress: 'progress',
-  trial_avg: 'trial avg',
-  mixed: 'steps + trial avg',
+  trial_avg: 'run avg',
+  mixed: 'steps + run avg',
 }
 
 function useNow(ms = 15000) {
@@ -183,8 +183,8 @@ function ClusterCard({
   onEdit: () => void
   onDelete: () => void
 }) {
-  const running = cluster.running_attempts + cluster.running_dev_runs
-  const recent = cluster.recently_finished_attempts + cluster.recently_finished_dev_runs
+  const running = cluster.running_runs + cluster.running_dev_runs
+  const recent = cluster.recently_finished_runs + cluster.recently_finished_dev_runs
 
   return (
     <article
@@ -292,25 +292,26 @@ function ClusterCard({
   )
 }
 
-function RunRow({ run, now }: { run: ActiveAttemptItem; now: number }) {
+function RunRow({ run, now }: { run: ActiveRunItem; now: number }) {
   const pct = run.progress_fraction != null ? Math.round(run.progress_fraction * 100) : null
   const etaTitle = run.eta_source ? `Estimated from ${ETA_SOURCE_LABEL[run.eta_source]}` : undefined
 
   return (
     <Link
       className={'item exp-run' + (run.recently_finished ? ' is-finished' : '')}
-      href={experimentPath(run.experiment_id) + '?attempt=' + encodeURIComponent(run.id)}
+      href={experimentPath(run.experiment_id) + '?run=' + encodeURIComponent(run.id)}
     >
       <div className="run-id">
         <div className="row run-head">
-          <strong>{run.arm_label || `Trial ${run.trial_index}`}</strong>
+          <strong>{run.method_label || `Run ${run.run_index}`}</strong>
           <span className="cluster-pill"><Icon name="server" size={11} />{run.cluster}</span>
           {run.host && run.host !== run.cluster && <small>{run.host}</small>}
           {run.gpu_model && <small>{run.gpu_count && run.gpu_count > 1 ? `${run.gpu_count}× ` : ''}{run.gpu_model}</small>}
           {run.slurm_job_id && <code>slurm:{run.slurm_job_id}</code>}
         </div>
         <code>
-          Trial {run.trial_index} · Seed {run.seed} · Attempt #{run.attempt_number}
+          Run {run.run_index} · Seed {run.seed}
+          {run.retry_number > 1 ? ` · Retry #${run.retry_number}` : ''}
           {run.latest_metric_name && run.latest_metric_value != null
             ? ` · ${run.latest_metric_name}=${number(run.latest_metric_value)}`
             : ''}

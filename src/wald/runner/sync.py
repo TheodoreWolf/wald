@@ -71,9 +71,12 @@ class _Stream:
         if not isinstance(meta, dict):
             raise ValueError("Invalid WAL metadata")
         meta.setdefault("run_id", run_id)
-        meta.setdefault("run_kind", "dev" if run_id.startswith("dev_") else "attempt")
+        kind = meta.get("run_kind")
+        if kind == "attempt":
+            meta["run_kind"] = "run"
+        elif kind is None:
+            meta["run_kind"] = "dev" if run_id.startswith("dev_") else "run"
         meta.setdefault("stream_id", path.stem)
-        # Legacy logs have no registration payload. Replay under the original ID.
         meta.setdefault("registered", True)
         if "offline_experiment" in meta and not isinstance(meta["offline_experiment"], dict):
             raise ValueError("Invalid offline experiment metadata")
@@ -82,12 +85,12 @@ class _Stream:
         return cls(path, meta, offset, size)
 
 
-def _register_attempt(
+def _register_run(
     stream: _Stream, experiments: dict[str, str], url: str, key: str | None
 ) -> str:
     info = stream.meta["offline_experiment"]
     if info.get("final_status") not in TERMINAL_STATUSES:
-        raise ValueError("Offline attempt has no final status")
+        raise ValueError("Offline run has no final status")
     local_id = info["experiment_id"]
     provenance = info["provenance"]
     if local_id not in experiments:
@@ -98,12 +101,13 @@ def _register_attempt(
         )
         experiments[local_id] = created["experiment_id"]
     info["server_experiment_id"] = experiments[local_id]
-    stream.save()  # Retain the mapping even if the lease request fails.
+    stream.save()
+    run_index = info.get("run_index", info.get("trial_index"))
     job = request_json(
         f"{url}/api/v1/agent/lease",
         {
             "experiment_id": experiments[local_id],
-            "trial_index": info["trial_index"],
+            "run_index": run_index,
             "worker_id": f"wald-sync-{socket.gethostname()}",
             "lease_seconds": DEFAULT_LEASE_SECONDS,
             "provenance": provenance,
@@ -111,16 +115,14 @@ def _register_attempt(
         api_key=key,
     )
     if not job["leased"]:
-        raise ValueError(f"Could not lease trial {info['trial_index']}")
+        raise ValueError(f"Could not lease run {run_index}")
     stream.meta["completion_pending"] = True
-    return job["attempt_id"]
+    return job["run_id"]
 
 
 def _sync_run(
     streams: list[_Stream], experiments: dict[str, str], url: str, key: str | None
 ) -> None:
-    # The runner's system stream owns registration and terminal status. SDK-only
-    # runs have their own metadata. Save the mapping before the first upload.
     streams.sort(key=lambda s: not s.path.name.endswith(".sys.wal.jsonl"))
     owner = streams[0]
     meta = owner.meta
@@ -132,13 +134,12 @@ def _sync_run(
             )
             run_id = started["dev_run_id"]
         else:
-            run_id = _register_attempt(owner, experiments, url, key)
+            run_id = _register_run(owner, experiments, url, key)
     for stream in streams:
         if not stream.meta["registered"] or stream.meta["run_id"] != run_id:
             stream.meta.update(registered=True, run_id=run_id)
             stream.save()
 
-    # Upload child metrics before the terminal status in the system stream.
     renew_at = time.monotonic() + DEFAULT_LEASE_SECONDS / 3
     for stream in reversed(streams):
         while stream.offset < stream.size:
@@ -146,7 +147,7 @@ def _sync_run(
                 request_json(
                     f"{url}/api/v1/agent/heartbeat",
                     {
-                        "attempt_id": run_id,
+                        "run_id": run_id,
                         "worker_id": f"wald-sync-{socket.gethostname()}",
                         "lease_seconds": DEFAULT_LEASE_SECONDS,
                     },
@@ -163,7 +164,7 @@ def _sync_run(
         request_json(
             f"{url}/api/v1/agent/complete",
             {
-                "attempt_id": run_id,
+                "run_id": run_id,
                 "status": info["final_status"],
                 "exit_code": info["exit_code"],
                 "stderr_tail": info["stderr_tail"],
@@ -182,7 +183,6 @@ def sync_wals(path: Path | None = None) -> int:
     if root.is_file():
         if not root.name.endswith(".wal.jsonl"):
             raise ValueError(f"Expected a WAL file or directory: {root}")
-        # Include sibling streams even when given an individual WAL path.
         local_id = root.name.split(".", 1)[0]
         paths = [p for p in root.parent.glob("*.wal.jsonl") if p.name.split(".", 1)[0] == local_id]
     else:
@@ -196,7 +196,6 @@ def sync_wals(path: Path | None = None) -> int:
             info = stream.meta.get("offline_experiment")
             if info and info.get("server_experiment_id"):
                 experiments[info["experiment_id"]] = info["server_experiment_id"]
-            # Filenames retain the local ID even after registration.
             runs[wal.name.split(".", 1)[0]].append(stream)
         except _SYNC_ERRORS as exc:
             print(f"wald: {wal}: {exc}", file=sys.stderr)

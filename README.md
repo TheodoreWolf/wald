@@ -101,6 +101,10 @@ Run via pull-based agents (recommended for Slurm / multi-cluster sweeps) or dire
 # Validate entrypoint signature locally & create experiment on server
 wald create exp.yaml
 
+# Top up seeds on an experiment or method later (without mutating older experiments)
+wald add-seeds <experiment_id_or_method_id> --seeds 3,4,5 [--method baseline]
+wald methods <project>
+
 # Pull-based worker (e.g. inside sbatch / docker run)
 wald agent <experiment_id>
 
@@ -109,9 +113,11 @@ wald run exp.yaml
 wald run exp.yaml --offline
 ```
 
+To carry over an existing baseline method (and reuse its completed runs) in a follow-up experiment, add `baseline_from: <experiment_id_or_method_id>` (or `attach_methods: [...]`) to the YAML. `wald create` automatically computes and uploads the local `git diff` against the baseline commit and highlights any changed files the baseline imported at runtime.
+
 #### Slurm arrays
 
-Run `wald create exp.yaml` **once** before submitting the array. Set `EXP_ID` to the returned experiment ID and use zero-based array indices from 0 through the reported trial count minus one. Each array task leases only its own trial.
+Run `wald create exp.yaml` **once** before submitting the array. Set `EXP_ID` to the returned experiment ID and use zero-based array indices from 0 through the reported run count minus one. Each array task leases only its own run.
 
 ```bash
 # On the submission host
@@ -119,10 +125,10 @@ wald create exp.yaml
 export EXP_ID=exp_...   # use the printed experiment_id
 
 # Inside the array job
-wald agent "$EXP_ID" --trial-index "$SLURM_ARRAY_TASK_ID"
+wald agent "$EXP_ID" --run-index "$SLURM_ARRAY_TASK_ID"
 ```
 
-The equivalent `wald run exp.yaml --experiment-id "$EXP_ID" --trial-index "$SLURM_ARRAY_TASK_ID"` uses the registered experiment. An online `wald run` without `--experiment-id` creates a new experiment on each invocation.
+The equivalent `wald run exp.yaml --experiment-id "$EXP_ID" --run-index "$SLURM_ARRAY_TASK_ID"` uses the registered experiment. An online `wald run` without `--experiment-id` creates a new experiment on each invocation.
 
 The runner forwards shutdown signals to the child process group. It allows 60 seconds for a checkpoint after `SIGUSR1` and 15 seconds after `SIGTERM` or `SIGINT` before sending `SIGKILL`. Override the grace period with `WALD_PREEMPT_GRACE_SECONDS` or `--preempt-grace-seconds` on `agent`, `run`, or `dev`.
 

@@ -17,9 +17,27 @@ MAX_COMPRESSED_BYTES = 16 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 
 
+class CodeDiffPayload(BaseModel):
+    base_method_id: str | None = None
+    target_method_id: str | None = None
+    base_sha: str | None = None
+    head_sha: str | None = None
+    changed_files: list[dict[str, Any]] = Field(default_factory=list)
+    diff_text: str | None = None
+    truncated: bool = False
+
+
 class ExperimentRequest(BaseModel):
     raw_yaml: str
     provenance: dict = Field(default_factory=dict)
+    code_diffs: list[CodeDiffPayload] = Field(default_factory=list)
+
+
+class AddSeedsRequest(BaseModel):
+    target_id: str
+    seeds: list[int] = Field(min_length=1)
+    method_selector: str | None = None
+    code_diff: CodeDiffPayload | None = None
 
 
 class DevStart(BaseModel):
@@ -34,19 +52,19 @@ class DevStart(BaseModel):
 class LeaseRequest(BaseModel):
     experiment_id: str
     worker_id: str = Field(min_length=1)
-    trial_index: int | None = Field(default=None, ge=0)
+    run_index: int | None = Field(default=None, ge=0)
     lease_seconds: int = Field(default=DEFAULT_LEASE_SECONDS, gt=0)
     provenance: dict = Field(default_factory=dict)
 
 
 class Heartbeat(BaseModel):
-    attempt_id: str
+    run_id: str
     worker_id: str = Field(min_length=1)
     lease_seconds: int = Field(default=DEFAULT_LEASE_SECONDS, gt=0)
 
 
 class Completion(BaseModel):
-    attempt_id: str
+    run_id: str
     status: Literal["completed", "failed", "oom", "preempted"]
     exit_code: int | None = None
     stderr_tail: str | None = None
@@ -112,14 +130,13 @@ def _gunzip(body):
     start = 0
     try:
         while start < len(body):
-            # Keep the final gzip trailer with its data even at the output limit.
             end = start + 8192
             if len(body) - end <= 8:
                 end = len(body)
-            if decoder.eof:  # Concatenated members share one output budget.
+            if decoder.eof:
                 decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
             remaining = MAX_DECOMPRESSED_BYTES - len(output)
-            if remaining <= 0:  # max_length=0 disables zlib's limit.
+            if remaining <= 0:
                 raise HTTPException(413, "Decompressed payload too large")
             output.extend(decoder.decompress(memoryview(body)[start:end], max_length=remaining))
             if decoder.unconsumed_tail:
@@ -186,6 +203,23 @@ def ingest_router(db: Database, api_key: str):
     @router.post("/agent/experiments")
     def create(body: ExperimentRequest):
         return db.create_experiment(**body.model_dump())
+
+    @router.get("/agent/methods/resolve")
+    def resolve_method(project: str, experiment: str | None = None, method: str | None = None):
+        return db.resolve_method_ref_info(project, experiment=experiment, method=method)
+
+    @router.get("/agent/methods/{method_id}")
+    def get_method(method_id: str):
+        return db.get_method(method_id)
+
+    @router.post("/agent/seeds")
+    def agent_add_seeds(body: AddSeedsRequest):
+        return db.add_seeds(
+            body.target_id,
+            body.seeds,
+            method_selector=body.method_selector,
+            code_diff=body.code_diff.model_dump() if body.code_diff else None,
+        )
 
     @router.post("/agent/lease")
     def lease(body: LeaseRequest):

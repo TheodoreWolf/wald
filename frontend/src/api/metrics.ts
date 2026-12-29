@@ -10,15 +10,18 @@ export interface Query {
 export interface ExperimentQuery extends Query {
   aggregate: Aggregate
   include_failed: boolean
+  include_archived?: boolean
   ci_level?: number
-  reference_arm_id?: string
+  reference_method_id?: string
   paired?: boolean
 }
 export interface Series {
   id: string
-  arm_id: string | null
-  attempt_id: string | null
+  method_id: string | null
+  run_id: string | null
   seed: number | null
+  retry_number?: number | null
+  archived?: boolean
   label: string
   is_baseline: boolean
   oat_factor: string | null
@@ -39,7 +42,9 @@ export interface ExperimentMetrics extends Metrics {
   experiment_id: string
   aggregate: Aggregate
   ci_level?: number
-  reference_arm_id?: string | null
+  reference_method_id?: string | null
+  hardware_drift?: boolean
+  gpu_models?: string[]
 }
 export interface DevMetrics extends Metrics {
   dev_run_id: string

@@ -936,7 +936,7 @@ def compare_arms_to_reference(
                 effective_scope = "seeds"
 
         entry: dict[str, Any] = dict(
-            reference_arm_id=reference_arm_id,
+            reference_method_id=reference_arm_id,
             scope_used=effective_scope,
             test_used=test,
             paired=False,

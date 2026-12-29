@@ -34,9 +34,9 @@ export function Tabs({ active, tabs }: {
       <Icon name={icon} />{label}{count != null && <small>{count}</small>}
     </Link>)}</nav>
 }
-export function Progress({ exp }: { exp: Pick<ExperimentSummary, 'progress' | 'trial_count'> }) {
+export function Progress({ exp }: { exp: Pick<ExperimentSummary, 'progress' | 'run_count'> }) {
   const { completed, running, failed } = exp.progress
-  const width = (n: number) => (n * 100 / (exp.trial_count || 1)) + '%'
+  const width = (n: number) => (n * 100 / (exp.run_count || 1)) + '%'
   return <div className="progress">
     <div className="bar">
       <i style={{ width: width(completed) }} /><i style={{ width: width(running) }} /><i style={{ width: width(failed) }} />

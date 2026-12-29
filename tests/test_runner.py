@@ -27,7 +27,12 @@ from wald.runner.profiler import (
     parse_cuda_visible_devices,
     parse_proc_stat_io,
 )
-from wald.runner.subprocess_exec import Shutdown, _supervise, classify_exit, run_attempt_subprocess
+from wald.runner.subprocess_exec import (
+    Shutdown,
+    _supervise,
+    classify_exit,
+    run_experiment_subprocess,
+)
 from wald.spec import SpecValidationError
 
 MB = 1024**2
@@ -207,15 +212,14 @@ def train(seed, scale=1, mode=None, delay=0, ready=None):
         sys.exit(2)
     if mode == "check":
         assert os.getsid(0) == os.getpid()
-        assert os.environ["WALD_RUN_KIND"] == "attempt"
-        assert os.environ["WALD_RUN_ID"] == "att_1"
+        assert os.environ["WALD_RUN_KIND"] == "run"
+        assert os.environ["WALD_RUN_ID"] == "run_1"
         assert os.environ["WALD_PROJECT"] == "unit"
         assert os.environ["WALD_EXPERIMENT_ID"] == "exp"
-        assert os.environ["WALD_TRIAL_ID"] == "trial"
-        assert os.environ["WALD_ARM_ID"] == "arm"
+        assert os.environ["WALD_METHOD_ID"] == "mth"
         assert os.environ["WALD_MODE"] == "offline"
         assert "WALD_API_KEY" not in os.environ
-        assert Path(os.environ["WALD_WAL_PATH"]).name == "att_1.child.wal.jsonl"
+        assert Path(os.environ["WALD_WAL_PATH"]).name == "run_1.child.wal.jsonl"
         return seed * scale
     if mode == "online":
         assert os.environ["WALD_INGEST_URL"]
@@ -235,12 +239,11 @@ def _events(path):
         ("oom", "oom", 2),
     ],
 )
-def test_fresh_attempt(tmp_path, mode, status, code, capfd):
-    result = run_attempt_subprocess(
-        attempt_id="att_1",
+def test_fresh_run(tmp_path, mode, status, code, capfd):
+    result = run_experiment_subprocess(
+        run_id="run_1",
         experiment_id="exp",
-        arm_id="arm",
-        trial_id="trial",
+        method_id="mth",
         project="unit",
         entrypoint="tests.test_runner:train",
         kwargs={"seed": 2, "scale": 1.25, "mode": mode},
@@ -258,11 +261,14 @@ def test_fresh_attempt(tmp_path, mode, status, code, capfd):
         assert capfd.readouterr().err.endswith(result.stderr_tail)
     if mode == "fail":
         assert "RuntimeError: deliberate failure" in result.stderr_tail
-    events = _events(tmp_path / "att_1.sys.wal.jsonl")
+    events = _events(tmp_path / "run_1.sys.wal.jsonl")
     assert events[0]["type"] == "provenance"
     assert events[-1]["status"] == status
     assert events[-1]["exit_code"] == code
     assert any(e["type"] == "metrics" for e in events)
+    assert any(
+        e["type"] == "provenance" and "imported_files" in e["data"] for e in events
+    )
 
 
 @pytest.mark.parametrize(
@@ -285,11 +291,11 @@ def test_classify_exit(code, tail, status):
 
 
 def test_dev_cli_without_sdk(tmp_path, monkeypatch):
-    monkeypatch.setenv("WALD_TRIAL_ID", "inherited")
+    monkeypatch.setenv("WALD_METHOD_ID", "inherited")
     code = """
 import os, sys, time
 assert 'wald' not in sys.modules
-assert 'WALD_TRIAL_ID' not in os.environ
+assert 'WALD_METHOD_ID' not in os.environ
 assert os.environ['WALD_PROJECT'] == 'unit'
 assert os.environ['WALD_RUN_KIND'] == 'dev'
 assert os.environ['WALD_WAL_PATH'].endswith(os.environ['WALD_RUN_ID'] + '.child.wal.jsonl')
@@ -336,16 +342,16 @@ sweep:
 
 def test_offline_cli_and_preflight(experiment, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("WALD_SERVER_URL", "http://127.0.0.1:1")
-    assert cli.main(["run", str(experiment), "--trial-index", "2", "--offline"]) == 0
+    assert cli.main(["run", str(experiment), "--run-index", "2", "--offline"]) == 0
     output = capsys.readouterr().out
     assert "completed" in output and "objective" in output
-    (log,) = tmp_path.glob("att_*.sys.wal.jsonl")
+    (log,) = tmp_path.glob("run_*.sys.wal.jsonl")
     assert {"type": "summary", "values": {"score": 6}} in _events(log)
-    assert cli.main(["run", str(experiment), "--trial-index", "4", "--offline"]) == 1
+    assert cli.main(["run", str(experiment), "--run-index", "4", "--offline"]) == 1
     experiment.write_text(experiment.read_text() + "kwargs: {typo: 1}\n")
     with pytest.raises(SpecValidationError, match="signature"):
         run_local_experiment(experiment, offline=True)
-    assert list(tmp_path.glob("att_*.sys.wal.jsonl")) == [log]
+    assert list(tmp_path.glob("run_*.sys.wal.jsonl")) == [log]
 
 
 @pytest.fixture
@@ -392,16 +398,16 @@ def listener(monkeypatch):
                 if job is None:
                     self.reply({"leased": False, "experiment_done": False})
                     return
-                index = body.get("trial_index") or 0
+                index = body.get("run_index") or 0
                 self.reply(
                     {
                         "leased": True,
                         "experiment_id": "exp",
                         "project": "unit",
-                        "trial_id": "trial",
-                        "arm_id": "arm",
-                        "attempt_id": f"att_{len(state.jobs)}",
-                        "trial_index": index,
+                        "method_id": "mth",
+                        "run_id": f"run_{len(state.jobs)}",
+                        "run_index": index,
+                        "retry_number": 1,
                         "entrypoint": "tests.test_runner:train",
                         "kwargs": job,
                         "metric": {"name": "score"},
@@ -418,8 +424,10 @@ def listener(monkeypatch):
                 self.reply(
                     {
                         "experiment_id": "exp",
-                        "arm_count": 2,
-                        "trial_count": 4,
+                        "method_count": 2,
+                        "run_count": 4,
+                        "queued_run_count": 4,
+                        "reused_run_count": 0,
                         "varying_keys": ["scale"],
                     }
                 )
@@ -463,18 +471,18 @@ def test_agent_loop_with_failure_and_retry(listener, tmp_path):
     assert len([p for p, b in listener.calls if p == "agent/lease"]) == 4
     assert (
         "agent/heartbeat",
-        {"attempt_id": "att_0", "worker_id": "worker", "lease_seconds": 1},
+        {"run_id": "run_0", "worker_id": "worker", "lease_seconds": 1},
     ) in listener.calls
     failed, completed = [body for path, body in listener.calls if path == "agent/complete"]
     assert failed["exit_code"] == 1 and "deliberate failure" in failed["stderr_tail"]
     assert completed == {
-        "attempt_id": "att_0",
+        "run_id": "run_0",
         "exit_code": 0,
         "status": "completed",
         "stderr_tail": None,
         "objective_value": 3,
     }
-    for run_id in ("att_0", "att_1"):
+    for run_id in ("run_0", "run_1"):
         received = [
             event
             for batch in listener.batches
@@ -493,19 +501,19 @@ def test_agent_loop_with_failure_and_retry(listener, tmp_path):
                 assert event.pop("wal_offset") == stream.tell()
         assert received == _events(path)
         assert any(e["type"] == "metrics" for e in received)
-    assert all(batch["run_kind"] == "attempt" for batch in listener.batches)
+    assert all(batch["run_kind"] == "run" for batch in listener.batches)
 
 
-def test_online_index_and_max_trials(listener, experiment):
+def test_online_index_and_max_runs(listener, experiment):
     listener.jobs = [{"seed": 5, "scale": 3}, {"seed": 1}, {"seed": 2}]
-    (result,) = run_local_experiment(experiment, trial_index=3)
+    (result,) = run_local_experiment(experiment, run_index=3)
     assert result.objective_value == 15
     assert listener.calls[0][0] == "agent/experiments"
     assert listener.calls[0][1]["raw_yaml"] == experiment.read_text()
-    assert listener.calls[1][1]["trial_index"] == 3
+    assert listener.calls[1][1]["run_index"] == 3
     assert (
         cli.main(
-            ["agent", "exp", "--max-trials", "1", "--poll-interval", "0.2", "--lease-seconds", "5"]
+            ["agent", "exp", "--max-runs", "1", "--poll-interval", "0.2", "--lease-seconds", "5"]
         )
         == 0
     )
@@ -530,7 +538,7 @@ def test_agent_forwards_preemption(listener, tmp_path, sig):
     (body,) = [body for path, body in listener.calls if path == "agent/complete"]
     assert body["status"] == "preempted" and body["exit_code"] == -sig
     assert listener.jobs == [{"seed": 1}]
-    assert _events(tmp_path / "att_1.sys.wal.jsonl")[-1]["status"] == "preempted"
+    assert _events(tmp_path / "run_1.sys.wal.jsonl")[-1]["status"] == "preempted"
 
 
 def test_cli_create_status_doctor_dev(listener, experiment, capsys):
@@ -657,7 +665,7 @@ def test_url_precedence(monkeypatch):
 def test_full_offline_sweep(experiment, tmp_path):
     results = run_local_experiment(experiment, offline=True)
     assert [r.objective_value for r in results] == [2, 5, 6, 15]
-    assert len(list(tmp_path.glob("att_*.sys.wal.jsonl"))) == 4
+    assert len(list(tmp_path.glob("run_*.sys.wal.jsonl"))) == 4
 
 
 @pytest.mark.parametrize("value", [1.25, True, float("nan"), float("inf")])
@@ -725,7 +733,7 @@ def test_lease_conflict_does_not_stop_agent(listener, capsys, lose_heartbeat):
     if lose_heartbeat:
         assert first.exit_code == -signal.SIGTERM
     assert second.objective_value == 2
-    assert "completion conflict (409) for att_1" in capsys.readouterr().err
+    assert "completion conflict (409) for run_1" in capsys.readouterr().err
 
 
 def test_child_self_exit_143(tmp_path):
@@ -767,7 +775,7 @@ time.sleep(4)
 
 
 def test_wal_resume_close_retry_and_duplicate_ack(tmp_path, monkeypatch):
-    path = tmp_path / "att_1.sys.wal.jsonl"
+    path = tmp_path / "run_1.sys.wal.jsonl"
     first = b'{"type":"status","status":"running"}\n'
     second = '{"type":"summary","values":{"μ":1}}\n'.encode()
     path.write_bytes(first + second)
@@ -780,10 +788,10 @@ def test_wal_resume_close_retry_and_duplicate_ack(tmp_path, monkeypatch):
         calls.append(body["events"])
         if len(calls) <= 2:
             raise TimeoutError
-        return {"accepted": len(body["events"]) - 1, "skipped": 1, "run_id": "att_1"}
+        return {"accepted": len(body["events"]) - 1, "skipped": 1, "run_id": "run_1"}
 
     monkeypatch.setattr(_http, "request_json", upload)
-    wal = _http.ParentWAL(tmp_path, "att_1", "attempt", "http://ingest", None)
+    wal = _http.ParentWAL(tmp_path, "run_1", "run", "http://ingest", None)
     wal.append({"type": "status", "status": "completed"})
     wal.close(timeout=2)
     assert len(calls) == 3
@@ -791,12 +799,12 @@ def test_wal_resume_close_retry_and_duplicate_ack(tmp_path, monkeypatch):
     assert [event["wal_offset"] for event in sent] == [len(first + second), path.stat().st_size]
     assert sent[-1]["status"] == "completed"
     assert int(cursor.read_text()) == path.stat().st_size
-    _http.ParentWAL(tmp_path, "att_1", "attempt", "http://ingest", None).close()
+    _http.ParentWAL(tmp_path, "run_1", "run", "http://ingest", None).close()
     assert len(calls) == 3
 
 
 def test_sync_registered_and_partial_ack(tmp_path, monkeypatch, capsys):
-    path = tmp_path / "nested" / "att_x.child.wal.jsonl"
+    path = tmp_path / "nested" / "run_x.child.wal.jsonl"
     path.parent.mkdir()
     line = b'{"type":"summary","values":{"score":1}}\n'
     path.write_bytes(line * 3)
@@ -814,7 +822,7 @@ def test_sync_registered_and_partial_ack(tmp_path, monkeypatch, capsys):
     assert cli.main(["sync"]) == 0
     assert int(cursor.read_text()) == 3 * len(line)
     assert calls[0] == calls[1]
-    assert calls[0]["run_id"] == "att_x" and calls[0]["run_kind"] == "attempt"
+    assert calls[0]["run_id"] == "run_x" and calls[0]["run_kind"] == "run"
     assert calls[0]["stream_id"] == path.stem
     assert [e["wal_offset"] for e in calls[0]["events"]] == [2 * len(line), 3 * len(line)]
     assert cli.main(["sync"]) == 0
@@ -822,16 +830,16 @@ def test_sync_registered_and_partial_ack(tmp_path, monkeypatch, capsys):
     assert "synced=0 skipped=1 failed=0" in capsys.readouterr().out
 
 
-def test_indexed_agent_polls_running_and_fails_on_failed_trial(monkeypatch):
+def test_indexed_agent_polls_running_and_fails_on_failed_run(monkeypatch):
     responses = iter(
         [
-            {"leased": False, "experiment_done": False, "pending_count": 0, "running_count": 1, "trial_status": "running"},
-            {"leased": False, "experiment_done": True, "pending_count": 0, "running_count": 0, "trial_status": "completed"},
+            {"leased": False, "experiment_done": False, "pending_count": 0, "running_count": 1, "run_status": "running"},
+            {"leased": False, "experiment_done": True, "pending_count": 0, "running_count": 0, "run_status": "completed"},
         ]
     )
     monkeypatch.setattr(agent, "request_json", lambda *args, **kwargs: next(responses))
     assert (
-        run_agent("exp", ingest_url="http://ingest", api_key="k", trial_index=0, poll_interval=0.01)
+        run_agent("exp", ingest_url="http://ingest", api_key="k", run_index=0, poll_interval=0.01)
         == []
     )
 
@@ -843,29 +851,29 @@ def test_indexed_agent_polls_running_and_fails_on_failed_trial(monkeypatch):
             "experiment_done": True,
             "pending_count": 0,
             "running_count": 0,
-            "trial_status": "failed",
+            "run_status": "failed",
         },
     )
     with pytest.raises(ValueError, match="already failed"):
-        run_agent("exp", ingest_url="http://ingest", api_key="k", trial_index=0, poll_interval=0.01)
+        run_agent("exp", ingest_url="http://ingest", api_key="k", run_index=0, poll_interval=0.01)
 
 
-def test_sync_ignores_torn_trailing_line_and_completes_trial(tmp_path, monkeypatch, capsys):
-    sys_wal = tmp_path / "att_local.sys.wal.jsonl"
-    child_wal = tmp_path / "att_local.child.wal.jsonl"
+def test_sync_ignores_torn_trailing_line_and_completes_run(tmp_path, monkeypatch, capsys):
+    sys_wal = tmp_path / "run_local.sys.wal.jsonl"
+    child_wal = tmp_path / "run_local.child.wal.jsonl"
     sys_wal.write_text('{"type":"status","status":"completed"}\n', encoding="utf-8")
     child_wal.write_bytes(b'{"type":"metrics","step":0,"wall_time":1.0,"values":{"x":1}}\n{"torn":')
     Path(f"{sys_wal}.meta.json").write_text(
         json.dumps(
             {
-                "run_id": "att_local",
-                "run_kind": "attempt",
+                "run_id": "run_local",
+                "run_kind": "run",
                 "stream_id": "s-sys",
                 "registered": False,
                 "offline_experiment": {
                     "experiment_id": "exp_local",
                     "raw_yaml": "project: p\nexperiment: e\nentrypoint: a:b\n",
-                    "trial_index": 0,
+                    "run_index": 0,
                     "provenance": {},
                     "final_status": "completed",
                     "exit_code": 0,
@@ -878,8 +886,8 @@ def test_sync_ignores_torn_trailing_line_and_completes_trial(tmp_path, monkeypat
     Path(f"{child_wal}.meta.json").write_text(
         json.dumps(
             {
-                "run_id": "att_local",
-                "run_kind": "attempt",
+                "run_id": "run_local",
+                "run_kind": "run",
                 "stream_id": "s-child",
                 "registered": False,
             }
@@ -891,7 +899,7 @@ def test_sync_ignores_torn_trailing_line_and_completes_trial(tmp_path, monkeypat
         if url.endswith("/agent/experiments"):
             return {"experiment_id": "exp_srv"}
         if url.endswith("/agent/lease"):
-            return {"leased": True, "attempt_id": "att_srv"}
+            return {"leased": True, "run_id": "run_srv"}
         if url.endswith("/ingest/batch"):
             return {"accepted": len(body["events"]), "skipped": 0, "run_id": body["run_id"]}
         if url.endswith("/agent/complete"):
@@ -905,7 +913,7 @@ def test_sync_ignores_torn_trailing_line_and_completes_trial(tmp_path, monkeypat
     monkeypatch.setattr(sync_mod, "request_json", fake_request)
     assert cli.main(["sync", str(tmp_path)]) == 0
     assert len(completed) == 1
-    assert completed[0]["attempt_id"] == "att_srv"
+    assert completed[0]["run_id"] == "run_srv"
     assert "ignoring" in capsys.readouterr().err
 
 
@@ -913,7 +921,7 @@ def test_parent_wal_survives_disk_full_without_raising(tmp_path, capsys):
     import io
 
     # 1. Partial write fails, then space frees up and next append truncates and succeeds.
-    wal = _http.ParentWAL(tmp_path, "att_full", "attempt", None, None)
+    wal = _http.ParentWAL(tmp_path, "run_full", "run", None, None)
 
     class _FailingStream:
         def __init__(self, inner):
@@ -948,7 +956,7 @@ def test_parent_wal_survives_disk_full_without_raising(tmp_path, capsys):
     assert _events(wal.path) == [{"type": "status", "status": "completed"}]
 
     # 2. Disk stays full all the way through close() with a real BufferedWriter.
-    wal2 = _http.ParentWAL(tmp_path, "att_enospc_close", "attempt", None, None)
+    wal2 = _http.ParentWAL(tmp_path, "run_enospc_close", "run", None, None)
     wal2._stream.close()
 
     class _AlwaysFullRaw(io.RawIOBase):
@@ -1014,14 +1022,14 @@ def test_offline_experiment_sync_retries_complete(listener, tmp_path, experiment
     leases = [b for p, b in listener.calls if p == "agent/lease"]
     assert leases[:4] == leases[4:]
     leases = leases[4:]
-    assert sorted(b["trial_index"] for b in leases) == list(range(4))
+    assert sorted(b["run_index"] for b in leases) == list(range(4))
     completions = [b for p, b in listener.calls if p == "agent/complete"]
     assert len(completions) == 5 and completions[-1] == completions[0]
     for i, lease in enumerate(leases):
         child, parent = listener.batches[i * 2 : i * 2 + 2]
-        assert child["run_id"] == parent["run_id"] == completions[i]["attempt_id"]
+        assert child["run_id"] == parent["run_id"] == completions[i]["run_id"]
         assert ".child." in child["stream_id"] and ".sys." in parent["stream_id"]
-        assert completions[i]["objective_value"] == results[lease["trial_index"]].objective_value
+        assert completions[i]["objective_value"] == results[lease["run_index"]].objective_value
 
 
 @pytest.mark.parametrize("status", [401, 422, 503])
@@ -1029,19 +1037,19 @@ def test_registration_error_policy(listener, tmp_path, experiment, status):
     listener.errors = {"agent/experiments": [status], "ingest/dev/start": [status]}
     expected = int(status < 500)
     assert cli.main(["dev", "--", sys.executable, "-c", "pass"]) == expected
-    assert cli.main(["run", str(experiment), "--trial-index", "0"]) == expected
+    assert cli.main(["run", str(experiment), "--run-index", "0"]) == expected
     assert len(list(tmp_path.glob("*.sys.wal.jsonl"))) == (0 if expected else 2)
 
 
 def test_indexed_agent_and_existing_experiment(listener, experiment, capsys):
-    assert cli.main(["agent", "exp", "--trial-index", "0"]) == 0
-    assert cli.main(["run", str(experiment), "--experiment-id", "exp", "--trial-index", "3"]) == 0
+    assert cli.main(["agent", "exp", "--run-index", "0"]) == 0
+    assert cli.main(["run", str(experiment), "--experiment-id", "exp", "--run-index", "3"]) == 0
     assert [p for p, b in listener.calls] == ["agent/lease"] * 2
-    assert [body["trial_index"] for _, body in listener.calls] == [0, 3]
-    assert cli.main(["run", str(experiment), "--trial-index", "0"]) == 0
-    assert 'wald agent <exp_id> --trial-index "$SLURM_ARRAY_TASK_ID"' in capsys.readouterr().err
+    assert [body["run_index"] for _, body in listener.calls] == [0, 3]
+    assert cli.main(["run", str(experiment), "--run-index", "0"]) == 0
+    assert 'wald agent <exp_id> --run-index "$SLURM_ARRAY_TASK_ID"' in capsys.readouterr().err
     with pytest.raises(SystemExit):
-        cli.main(["agent", "exp", "--trial-index", "-1"])
+        cli.main(["agent", "exp", "--run-index", "-1"])
 
 
 def test_ingest_only_doctor(listener, monkeypatch, capsys):

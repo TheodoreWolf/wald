@@ -3,6 +3,7 @@ import type { DevMetrics, ExperimentMetrics, ExperimentQuery, Query } from './me
 import type {
   ActiveExperimentsResponse,
   ActiveRuns,
+  CodeDiffSummary,
   DevDetail,
   DevRun,
   Experiment,
@@ -10,9 +11,11 @@ import type {
   HypothesisStatus,
   Project,
   ProjectDetail,
+  ProjectMethod,
   RegisteredCluster,
   Results,
   ResultsQuery,
+  Run,
   Sweep,
 } from './types'
 import { devPath, experimentPath, projectPath } from '../router'
@@ -46,18 +49,50 @@ interface Created {
   name: string
   hypothesis: string | null
   sweep_method: Sweep
-  arm_count: number
-  trial_count: number
+  method_count: number
+  run_count: number
+  queued_run_count: number
+  reused_run_count: number
   varying_keys: string[]
 }
 export const api = {
   health: () => get<{ ok: boolean; role: 'ui'; version: string }>('/health'),
   projects: () => get<{ projects: Project[] }>('/projects'),
   project: (name: string) => get<ProjectDetail>(projectPath(name), undefined, { project: name }),
+  projectMethods: (name: string, params?: { entrypoint?: string; experiment_id?: string }) =>
+    get<{ methods: ProjectMethod[] }>(projectPath(name) + '/methods', params, { project: name }),
   experiment: (id: string) => get<Experiment>(experimentPath(id), undefined, { experiment_id: id }),
   editExperiment: (id: string, patch: { hypothesis?: string | null; hypothesis_status?: HypothesisStatus | null }) =>
     post<ExperimentSummary>(experimentPath(id), patch, 'PATCH'),
   create: (raw_yaml: string) => post<Created>('/experiments', { raw_yaml }),
+  attachMethod: (
+    experimentId: string,
+    body: { method_id: string; is_baseline?: boolean; label?: string | null; seeds?: number[] },
+  ) => post<{ experiment_id: string; method_id: string; pinned_seeds: number[]; queued_run_count: number; reused_run_count: number }>(
+    experimentPath(experimentId) + '/methods',
+    body,
+  ),
+  syncMethodSeeds: (experimentId: string, methodId: string, seeds?: number[]) =>
+    post<{ experiment_id: string; method_id: string; pulled_seeds: number[] }>(
+      experimentPath(experimentId) + '/methods/' + encodeURIComponent(methodId) + '/sync-seeds',
+      seeds ? { seeds } : {},
+    ),
+  reviewMethodDrift: (experimentId: string, methodId: string, reviewed: boolean) =>
+    post<{ experiment_id: string; method_id: string; reviewed: boolean; diff_ids: string[] }>(
+      experimentPath(experimentId) + '/methods/' + encodeURIComponent(methodId) + '/drift/review',
+      { reviewed },
+    ),
+  diff: (diffId: string) => request<CodeDiffSummary>(root + '/diffs/' + encodeURIComponent(diffId), {}),
+  blob: (sha256: string) => request<{ sha256: string; content: string }>(root + '/blobs/' + encodeURIComponent(sha256), {}),
+  archiveRun: (runId: string, archived: boolean) =>
+    post<Run>('/runs/' + encodeURIComponent(runId), { archived }, 'PATCH'),
+  archiveMethodRuns: (
+    methodId: string,
+    body: { archived: boolean; experiment_id?: string; seeds?: number[] },
+  ) => post<{ method_id: string; archived: boolean; updated_count: number }>(
+    '/methods/' + encodeURIComponent(methodId) + '/runs/archive',
+    body,
+  ),
   metrics: (id: string, query: ExperimentQuery) => get<ExperimentMetrics>(experimentPath(id) + '/metrics', query, { experiment_id: id }),
   results: (id: string, query?: ResultsQuery) => get<Results>(experimentPath(id) + '/results', query, { experiment_id: id }),
   csv: (id: string, query?: ResultsQuery) => {

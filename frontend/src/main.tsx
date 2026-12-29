@@ -22,7 +22,7 @@ function App() {
   const current = !section || section === 'projects' || section === 'experiments' ? '/' : '/' + section
   const appearance = useAppearance()
   const active = useResource(api.active())
-  const count = active.data && active.data.attempts.length + active.data.dev_runs.length
+  const count = active.data && active.data.runs.length + active.data.dev_runs.length
   const live = useSSE({}, refresh)
   function page() {
     if (!extra) {
@@ -31,7 +31,9 @@ function App() {
       if (section === 'settings' && !id) return <SettingsPage {...appearance} />
       if (section === 'projects' && id) return <ProjectPage name={id} dev={tab === 'dev'} />
       if (section === 'dev') return id ? <DevDetailPage id={id} tab={tab} /> : <DevPage project={searchParams.get('project') || undefined} />
-      if (section === 'experiments' && id) return <ExperimentPage id={id} tab={tab} focus={searchParams.get('attempt')} />
+      if (section === 'experiments' && id) {
+        return <ExperimentPage id={id} tab={tab} focus={searchParams.get('run') || searchParams.get('attempt')} />
+      }
     }
     return <p>Page not found. <Link href="/">View projects</Link></p>
   }
