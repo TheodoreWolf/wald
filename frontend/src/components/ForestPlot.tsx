@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef, useState } from 'react'
 import type { ArmComparison, Results } from '../api/types'
 import { number } from '../format'
 
@@ -47,6 +48,18 @@ export function ForestPlot({
   colorAt: (index: number) => string
   onSelect?: (armId: string) => void
 }) {
+  const svg = useRef<SVGSVGElement>(null)
+  const [valueW, setValueW] = useState(0)
+  useLayoutEffect(() => {
+    if (!svg.current) return
+    // Measure the full label, including the optional q-value, in viewBox units.
+    let widest = 0
+    for (const label of svg.current.querySelectorAll<SVGTextElement>('.forest-val')) {
+      widest = Math.max(widest, label.getComputedTextLength())
+    }
+    setValueW(Math.ceil(widest))
+  }, [rows, metric])
+
   const items: ForestItem[] = rows.flatMap((row, i) => {
     const cmp = row.comparisons?.[metric]
     if (!cmp || cmp.delta == null) return []
@@ -70,7 +83,8 @@ export function ForestPlot({
 
   const labelW = 165
   const plotW = 360
-  const statsW = 195
+  const statsPad = 12
+  const statsW = Math.max(195, valueW + 2 * statsPad)
   const width = labelW + plotW + statsW
   const rowH = 30
   const topPad = 14
@@ -102,7 +116,13 @@ export function ForestPlot({
         {anyInterim && <span className="warn-pill">Interim (runs active)</span>}
       </header>
       <div className="forest-scroll">
-        <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`Forest plot of ${metric} vs ${refLabel}`}>
+        <svg
+          ref={svg}
+          viewBox={`0 0 ${width} ${height}`}
+          style={{ minWidth: width }}
+          role="img"
+          aria-label={`Forest plot of ${metric} vs ${refLabel}`}
+        >
           {rope != null && rope > 0 && (
             <rect
               x={scaleX(-rope)}
@@ -150,7 +170,7 @@ export function ForestPlot({
                   </>
                 )}
                 <circle cx={cx} cy={y} r={4.2} fill={stroke} stroke="var(--panel)" strokeWidth="1.2" />
-                <text x={labelW + plotW + 12} y={y + 4} className="forest-val" fill={stroke}>
+                <text x={labelW + plotW + statsPad} y={y + 4} className="forest-val" fill={stroke}>
                   {statText}
                   {cmp.q_value != null && <tspan fill="var(--muted)"> q={fmtQ(cmp.q_value)}</tspan>}
                 </text>

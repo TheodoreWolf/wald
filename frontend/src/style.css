@@ -619,7 +619,7 @@ button.mini { min-height: 27px; padding: 3px 8px; font-size: 12px }
 .forest-head { justify-content: space-between; margin-bottom: 8px }
 .forest-head h3 { font: 13.5px var(--mono); margin-bottom: 2px }
 .forest-scroll { overflow-x: auto }
-.forest svg { display: block; width: 100%; min-width: 560px; max-width: 820px; height: auto }
+.forest svg { display: block; width: 100%; max-width: 820px; height: auto }
 .forest-row { cursor: pointer }
 .forest-row:hover rect { fill: var(--row-hover) }
 .forest-label { fill: var(--text); font: 12px var(--mono) }
