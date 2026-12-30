@@ -55,7 +55,8 @@ Mounts **only** `/api/v1/ingest/*` and `/api/v1/agent/*`. Every route requires `
 - `GET /api/v1/agent/methods/{method_id}` -> method detail + provenance for client-side top-up diffing.
 - `POST /api/v1/agent/seeds` -> `{"target_id": "exp_...|mth_...", "seeds": [3, 4], "method_selector": null, "code_diff": null}`.
 - `POST /api/v1/agent/lease`
-  - Body: `{"experiment_id": "exp_...", "worker_id": "host-1234", "run_index": null, "lease_seconds": 120, "provenance": {}}`
+  - Body: `{"experiment_id": "exp_...", "worker_id": "host-1234", "run_index": null, "lease_seconds": 120, "started_at": null, "provenance": {}}`
+  - For backfills, pass the original `started_at` as Unix seconds (e.g. `1735410000.12`) or an ISO 8601 timestamp with a time zone. Send the original finish time as `wall_time` on the terminal status event so the run contributes its actual duration to ETA estimates. Omitting `started_at` or passing `null` uses server time. Lease expiry always uses server time.
   - Returns either:
     - `{"leased": true, "experiment_id": "...", "project": "...", "method_id": "mth_...", "run_id": "run_...", "run_index": 0, "retry_number": 1, "entrypoint": "pkg.train:main", "kwargs": {...}, "seed": 0, "metric": {"name": "eval/return", "goal": "maximize"}, "lease_expires_at": "..."}`
     - `{"leased": false, "experiment_done": true, "pending_count": 0, "running_count": 0, "run_status": "running|completed|failed|archived"}` (`run_status` included when `run_index` was specified; out-of-range `run_index` returns `404`).

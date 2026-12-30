@@ -169,6 +169,30 @@ def test_atomic_leasing(db):
     assert len(db.active()["runs"]) == 2
 
 
+def test_historical_lease_start_and_retry(clients):
+    ingest, ui = clients
+    eid = post(ingest, "/agent/experiments", raw_yaml=SPEC)["experiment_id"]
+    request = dict(experiment_id=eid, worker_id="bridge", run_index=0)
+    for invalid in (True, "not a timestamp", "2025-01-01T12:00:00", 1e100, "0001-01-01T00:00:00+01:00"):
+        response = ingest.post(API + "/agent/lease", json=dict(request, started_at=invalid))
+        assert response.status_code == 422
+
+    first = post(ingest, "/agent/lease", **request, started_at=0)
+    post(ingest, "/agent/complete", run_id=first["run_id"], status="preempted")
+    retry = post(ingest, "/agent/lease", **request, started_at="2025-01-01T12:00:00.125+02:00")
+    assert retry["retry_number"] == 2
+    runs = {r["id"]: r for r in ui.get(f"{API}/experiments/{eid}").json()["runs"]}
+    assert runs[first["run_id"]]["started_at"] == "1970-01-01T00:00:00.000000Z"
+    run = runs[retry["run_id"]]
+    assert run["started_at"] == "2025-01-01T10:00:00.125000Z"
+    assert run["started_at"] < run["created_at"] <= run["updated_at"] < retry["lease_expires_at"]
+
+    live = post(ingest, "/agent/lease", experiment_id=eid, worker_id="live")
+    runs = ui.get(f"{API}/experiments/{eid}").json()["runs"]
+    current = next(r for r in runs if r["id"] == live["run_id"])
+    assert current["started_at"] == current["updated_at"]
+
+
 def test_retry_stale_lease_late_wal_and_agent_completion(clients, db):
     ingest, ui = clients
     eid = post(ui, "/experiments", raw_yaml=SPEC)["experiment_id"]
@@ -655,12 +679,8 @@ def test_wal_cursor_rolls_back_on_failure_and_serializes_retries(db):
 def test_wall_time_aligns_sequential_seeds(db, uneven):
     eid = db.create_experiment(SPEC)["experiment_id"]
     for i, start in enumerate((1000, 5000)):
-        run = db.lease(eid, "worker")["run_id"]
-        with db.transaction(write=True) as conn:
-            conn.execute(
-                "UPDATE runs SET started_at=? WHERE id=?",
-                (datetime.fromtimestamp(start, UTC).isoformat(), run),
-            )
+        started = datetime.fromtimestamp(start, UTC)
+        run = db.lease(eid, "worker", started_at=started)["run_id"]
         steps = [0, 1, 2] if uneven and i else [0, 2]
         points = [dict(metric(j, loss=2 * i + j), wall_time=start + j) for j in steps]
         db.ingest_batch("run", run, points)
@@ -1091,23 +1111,25 @@ seeds: [0, 1, 2]
         "/agent/lease",
         experiment_id=eid_b,
         worker_id="cluster-b-w0",
+        started_at=now.timestamp() - 700,
         provenance={"cluster": "cluster-b", "host": "gpu01"},
     )["run_id"]
+    post(
+        ingest,
+        "/ingest/batch",
+        run_kind="run",
+        run_id=b0,
+        events=[dict(type="status", status="completed", wall_time=now.timestamp() - 600)],
+    )
     post(ingest, "/agent/complete", run_id=b0, status="completed", objective_value=1.2)
-    with db.transaction(write=True) as conn:
-        conn.execute(
-            "UPDATE runs SET started_at=?, finished_at=? WHERE id=?",
-            (iso_ago(700), iso_ago(600), b0),
-        )
     b1 = post(
         ingest,
         "/agent/lease",
         experiment_id=eid_b,
         worker_id="cluster-b-w1",
+        started_at=iso_ago(40),
         provenance={"cluster": "cluster-b", "host": "gpu02"},
     )["run_id"]
-    with db.transaction(write=True) as conn:
-        conn.execute("UPDATE runs SET started_at=? WHERE id=?", (iso_ago(40), b1))
 
     # Experiment C: recently finished experiment on unregistered cluster "cluster-c"
     eid_c = post(ui, "/experiments", raw_yaml=SPEC.replace("[4, 8]", "[4]"))["experiment_id"]
@@ -1151,6 +1173,7 @@ seeds: [0, 1, 2]
 
     exp_b = by_exp[eid_b]
     runs_b = {r["id"]: r for r in exp_b["runs"]}
+    assert runs_b[b0]["duration_seconds"] == pytest.approx(100.0)
     assert runs_b[b1]["eta_source"] == "trial_avg"
     assert runs_b[b1]["eta_seconds"] == pytest.approx(60.0, abs=3.0)
     assert exp_b["eta_source"] == "trial_avg"

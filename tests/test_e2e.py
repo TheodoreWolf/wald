@@ -544,6 +544,8 @@ sweep:
         info = exp_client.info()
         assert info["status"] == "completed"
         assert info["best_metric"] == pytest.approx(42.5)
+        (run,) = info["runs"]
+        assert run["started_at"] < run["finished_at"]
 
         # Verify steps are 0, 1, 2 (M2: unstepped section() did not advance global step)
         # and zero duplicate points after re-sync!

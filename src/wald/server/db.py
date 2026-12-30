@@ -2518,9 +2518,15 @@ class Database:
         run_index: int | None = None,
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
         provenance: dict | None = None,
+        started_at: datetime | None = None,
     ) -> dict:
         with self._write() as (conn, events):
             now = _time()
+            # Backfills change the run's execution time only, never the lease clock.
+            try:
+                started = _iso(started_at) if started_at is not None else now
+            except OverflowError as exc:
+                raise ValueError("started_at is outside the supported UTC range") from exc
             self._expire(conn, events, now)
             exp = _one(conn, _EXPERIMENT + " WHERE e.id=?", (experiment_id,))
             requested_status: str | None = None
@@ -2581,7 +2587,7 @@ class Database:
                            provenance_json=?, summary_json='{}', objective_value=NULL,
                            started_at=?, finished_at=NULL, updated_at=?
                        WHERE id=?""",
-                    (worker_id, expires, _json(norm_prov), now, now, run_id),
+                    (worker_id, expires, _json(norm_prov), started, now, run_id),
                 )
             else:
                 # Re-leasing a preempted run creates a new retry Run row
@@ -2604,7 +2610,7 @@ class Database:
                         expires,
                         _json(norm_prov),
                         now,
-                        now,
+                        started,
                         now,
                     ),
                 )

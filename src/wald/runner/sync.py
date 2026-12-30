@@ -61,6 +61,22 @@ class _Stream:
     def save(self) -> None:
         atomic_write(Path(f"{self.path}.meta.json"), self.meta)
 
+    def run_start(self) -> float | None:
+        """Read the supervisor's initial running event, even for pre-existing WALs."""
+        with self.path.open("rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise ValueError("Invalid WAL event")
+                if event.get("type") == "provenance":
+                    continue
+                if event.get("type") == "status" and event.get("status") == "running":
+                    return event.get("wall_time")
+                break
+        return None
+
     @classmethod
     def load(cls, path: Path) -> _Stream:
         run_id = path.name.split(".", 1)[0]
@@ -110,6 +126,7 @@ def _register_run(
             "run_index": run_index,
             "worker_id": f"wald-sync-{socket.gethostname()}",
             "lease_seconds": DEFAULT_LEASE_SECONDS,
+            "started_at": stream.run_start(),
             "provenance": provenance,
         },
         api_key=key,
