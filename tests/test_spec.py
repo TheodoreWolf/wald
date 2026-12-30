@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from wald.spec import (
@@ -10,6 +12,12 @@ from wald.spec import (
     validate_entrypoint_kwargs,
 )
 from wald.types import MethodRef, MetricGoal, SweepMethod
+
+
+def test_enum_strings_use_wire_values() -> None:
+    assert str(SweepMethod.OAT) == "oat"
+    assert f"{SweepMethod.OAT:>5}" == "  oat"
+    assert json.dumps(SweepMethod.OAT) == '"oat"'
 
 
 def sample_train(lr: float, hidden_dim: int, clip_eps: float = 0.2, seed: int = 0) -> float:

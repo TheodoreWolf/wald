@@ -8,7 +8,7 @@ See the [HTTP/SSE specification](https://github.com/TheodoreWolf/wald/blob/main/
 
 ## Install
 
-Wald requires Python 3.11+ on a POSIX system. Choose an install target in an active virtual environment.
+Wald requires Python 3.10+ on a POSIX system. Choose an install target in an active virtual environment.
 
 ```bash
 # Client SDK and CLI (only PyYAML required)

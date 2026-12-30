@@ -10,7 +10,7 @@ readme = "README.md"
 authors = [{ name = "Theo Wolf" }]
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 keywords = ["experiment-tracking", "machine-learning", "profiling", "sweeps"]
 classifiers = [
     "Intended Audience :: Science/Research",
@@ -74,7 +74,7 @@ addopts = "-q"
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py310"
 src = ["src", "tests"]
 
 [tool.ruff.lint]

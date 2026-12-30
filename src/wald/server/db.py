@@ -9,7 +9,7 @@ import math
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import contextmanager, nullcontext
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from statistics import median
 from threading import Lock
@@ -259,18 +259,19 @@ def _id(prefix: str) -> str:
 
 
 def _iso(dt: datetime) -> str:
-    return dt.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return dt.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _time(seconds: float = 0) -> str:
-    return _iso(datetime.now(UTC) + timedelta(seconds=seconds))
+    return _iso(datetime.now(timezone.utc) + timedelta(seconds=seconds))
 
 
 def _parse_ts(value: str | None) -> float | None:
     if not value:
         return None
     try:
-        return datetime.fromisoformat(value).timestamp()
+        # Python 3.10 requires an explicit offset for UTC timestamps.
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
 
@@ -2846,7 +2847,7 @@ class Database:
             finished = now
             if terminal and terminal.get("wall_time") is not None:
                 finished = (
-                    datetime.fromtimestamp(terminal["wall_time"], UTC)
+                    datetime.fromtimestamp(terminal["wall_time"], timezone.utc)
                     .isoformat()
                     .replace("+00:00", "Z")
                 )
@@ -3277,7 +3278,7 @@ class Database:
         cluster_filter = cluster.strip().lower() if cluster and cluster.strip() else None
         self._refresh()
         with self.transaction() as conn:
-            now_dt = datetime.now(UTC)
+            now_dt = datetime.now(timezone.utc)
             now_ts = now_dt.timestamp()
             now_iso = _iso(now_dt)
             cutoff_iso = _iso(now_dt - timedelta(hours=recent_hours))
@@ -3428,7 +3429,7 @@ class Database:
                     )
 
                 wall_iso = (
-                    _iso(datetime.fromtimestamp(prog["last_metric_wall"], UTC))
+                    _iso(datetime.fromtimestamp(prog["last_metric_wall"], timezone.utc))
                     if prog["last_metric_wall"] is not None
                     else None
                 )
@@ -3747,7 +3748,7 @@ class Database:
                     )
                 )
                 wall_iso = (
-                    _iso(datetime.fromtimestamp(prog["last_metric_wall"], UTC))
+                    _iso(datetime.fromtimestamp(prog["last_metric_wall"], timezone.utc))
                     if prog["last_metric_wall"] is not None
                     else None
                 )
@@ -4644,9 +4645,9 @@ def _wall_origin(conn, kind: str, member: dict) -> float:
         "SELECT min(min_wall) FROM metric_chunks WHERE run_kind=? AND run_id=?",
         (kind, member["id"]),
     ).fetchone()[0]
-    if not member["started_at"]:
+    started = _parse_ts(member["started_at"])
+    if started is None:
         return earliest or 0.0
-    started = datetime.fromisoformat(member["started_at"]).timestamp()
     return started if earliest is None else min(started, earliest)
 
 

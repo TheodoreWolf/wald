@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -99,7 +99,7 @@ class ClusterMonitor:
     def ping(self, *, name: str | None = None, force: bool = True) -> dict:
         """Check registered clusters (or a single named cluster) now."""
         self.db._refresh()
-        now_dt = datetime.now(UTC)
+        now_dt = datetime.now(timezone.utc)
         now_ts = now_dt.timestamp()
         now_iso = _iso(now_dt)
 
@@ -194,7 +194,7 @@ class ClusterMonitor:
             return self.tick_seconds
         if not clusters:
             return self.tick_seconds
-        now_ts = datetime.now(UTC).timestamp()
+        now_ts = datetime.now(timezone.utc).timestamp()
         soonest = self.tick_seconds
         for c in clusters:
             last_ts = _parse_ts(c["last_checked_at"])

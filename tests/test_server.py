@@ -5,7 +5,7 @@ import io
 import json
 import secrets
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from unittest.mock import Mock
 
 import pytest
@@ -550,7 +550,7 @@ def test_terminal_wal_recovers_unclaimed_run(db):
     assert db.experiment(eid)["best_metric"] == 4
     db.complete(rid, "completed")
     run_rec = db.experiment(eid)["runs"][0]
-    assert datetime.fromisoformat(run_rec["finished_at"]).timestamp() == 1002
+    assert datetime.fromisoformat(run_rec["finished_at"].replace("Z", "+00:00")).timestamp() == 1002
 
 
 @pytest.mark.parametrize("timeout", [False, True])
@@ -679,7 +679,7 @@ def test_wal_cursor_rolls_back_on_failure_and_serializes_retries(db):
 def test_wall_time_aligns_sequential_seeds(db, uneven):
     eid = db.create_experiment(SPEC)["experiment_id"]
     for i, start in enumerate((1000, 5000)):
-        started = datetime.fromtimestamp(start, UTC)
+        started = datetime.fromtimestamp(start, timezone.utc)
         run = db.lease(eid, "worker", started_at=started)["run_id"]
         steps = [0, 1, 2] if uneven and i else [0, 2]
         points = [dict(metric(j, loss=2 * i + j), wall_time=start + j) for j in steps]
@@ -700,7 +700,7 @@ def test_wall_time_aligns_sequential_seeds(db, uneven):
 
 def test_dev_wall_time_uses_run_start_before_first_metric(db):
     run = db.start_dev_run()["dev_run_id"]
-    start = datetime.fromisoformat(db.dev_run(run)["started_at"]).timestamp()
+    start = datetime.fromisoformat(db.dev_run(run)["started_at"].replace("Z", "+00:00")).timestamp()
     db.ingest_batch("dev", run, [dict(metric(1, x=2), wall_time=start + 5)])
     assert db.metrics(dev_run_id=run, x_axis="wall_time")["series"]["x"][0]["x"] == [5]
 
@@ -1055,7 +1055,7 @@ def test_active_experiments_cluster_attribution_eta_and_recent_finished(clients,
     post(ui, "/clusters", name="cluster-a")
     post(ui, "/clusters", name="cluster-b")
 
-    now = datetime.now(UTC)
+    now = datetime.now(timezone.utc)
 
     def iso_ago(seconds: float) -> str:
         return (now - timedelta(seconds=seconds)).isoformat(timespec="microseconds").replace("+00:00", "Z")
