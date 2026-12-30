@@ -1421,7 +1421,7 @@ sweep:
         assert conn.execute("SELECT count(*) FROM eval_samples WHERE run_id=?", (dev_id,)).fetchone()[0] == 0
 
 
-def test_v1_to_v2_database_migration(tmp_path):
+def _legacy_database(tmp_path, *, with_eval_samples=True):
     import sqlite3
 
     from wald.server.chunks import encode_scores
@@ -1487,6 +1487,10 @@ def test_v1_to_v2_database_migration(tmp_path):
             k INTEGER, paired_items INTEGER NOT NULL DEFAULT 0, scores_zstd BLOB, item_ids_zstd BLOB,
             UNIQUE(run_kind, run_id, metric_key, step)
         );
+        CREATE TRIGGER delete_dev_chunks AFTER DELETE ON dev_runs BEGIN
+            DELETE FROM metric_chunks WHERE run_kind='dev' AND run_id=OLD.id;
+            DELETE FROM ingest_streams WHERE run_kind='dev' AND run_id=OLD.id;
+        END;
         """
     )
     now = "2026-12-28T12:00:00Z"
@@ -1521,13 +1525,51 @@ def test_v1_to_v2_database_migration(tmp_path):
         "INSERT INTO metric_chunks (run_kind,run_id,metric_key,chunk_seq,count,min_step,max_step,min_wall,max_wall,payload_zstd) VALUES ('attempt','att_0b','loss',0,1,0,0,1000,1000,?)",
         (encode_chunk([(0.0, 1000.0, 1.5)]),),
     )
+    if with_eval_samples:
+        conn.execute(
+            "INSERT INTO eval_samples (run_kind,run_id,metric_key,step,wall_time,n,mean,std,is_binary,k,paired_items,scores_zstd,item_ids_zstd) VALUES ('attempt','att_0b','loss',0,1000,2,1.5,0.5,0,NULL,0,?,NULL)",
+            (encode_scores([1.0, 2.0]),),
+        )
+    else:
+        # Early v0.1 releases predate eval samples.
+        conn.execute("DROP TABLE eval_samples")
+    conn.execute("INSERT INTO dev_runs (id, status) VALUES ('dev_1', 'completed')")
     conn.execute(
-        "INSERT INTO eval_samples (run_kind,run_id,metric_key,step,wall_time,n,mean,std,is_binary,k,paired_items,scores_zstd,item_ids_zstd) VALUES ('attempt','att_0b','loss',0,1000,2,1.5,0.5,0,NULL,0,?,NULL)",
-        (encode_scores([1.0, 2.0]),),
+        """INSERT INTO metric_chunks (run_kind,run_id,metric_key,chunk_seq,payload_zstd)
+           VALUES ('dev','dev_1','loss',0,?)""",
+        (encode_chunk([(0.0, 1000.0, 2.0)]),),
     )
     conn.execute("INSERT INTO ingest_streams VALUES ('attempt','att_0b','s1',42)")
     conn.commit()
     conn.close()
+    return path
+
+
+def _interrupt_legacy_upgrade(path, *, reopened):
+    """Reproduce the persisted state of the old auto-committing migration."""
+    import sqlite3
+
+    from wald.server.db import _SCHEMA, _stage_v2_tables
+
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    _stage_v2_tables(conn, {"arms"})
+    conn.execute("DROP TABLE metric_chunks")
+    conn.commit()
+    if reopened:
+        # Old startup skipped migration once methods existed and created empty metric_chunks.
+        conn.executescript(_SCHEMA)
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "with_eval_samples, state",
+    [(False, "legacy"), (True, "legacy"), (True, "interrupted"), (False, "reopened")],
+)
+def test_v1_to_v2_database_migration(tmp_path, with_eval_samples, state):
+    path = _legacy_database(tmp_path, with_eval_samples=with_eval_samples)
+    if state != "legacy":
+        _interrupt_legacy_upgrade(path, reopened=state == "reopened")
 
     migrated = Database(path)
     try:
@@ -1540,10 +1582,17 @@ def test_v1_to_v2_database_migration(tmp_path):
         assert exp["metric_keys"] == ["loss"]
 
         res = migrated.results("exp_1")
-        assert res["has_eval_samples"] is True
+        assert res["has_eval_samples"] is with_eval_samples
         assert res["rows"][0]["metrics"]["loss"]["mean"] == pytest.approx(1.5)
         assert len(res["rows"][0]["runs"]) == 2
         assert len(res["rows"][0]["runs"][0]["retries"]) == 1
+
+        assert migrated.dev_run("dev_1")["metric_keys"] == ["loss"]
+        migrated.delete_dev_run("dev_1")
+        with migrated.transaction() as conn:
+            assert [r[0] for r in conn.execute("SELECT run_id FROM metric_chunks")] == ["att_0b"]
+            stream = conn.execute("SELECT run_kind,ack_offset FROM ingest_streams").fetchone()
+            assert tuple(stream) == ("run", 42)
 
         # Pending seed 1 migrated cleanly and is leaseable!
         lease = migrated.lease("exp_1", "worker-new")
@@ -1553,6 +1602,45 @@ def test_v1_to_v2_database_migration(tmp_path):
         assert migrated.experiment("exp_1")["status"] == "completed"
     finally:
         migrated.close()
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (
+            "INSERT INTO metric_chunks SELECT * FROM metric_chunks_v2 WHERE run_kind='dev'",
+            "metric_chunks and metric_chunks_v2",
+        ),
+        ("ALTER TABLE sweep_observations RENAME COLUMN run_id TO attempt_id", "Unrecognized partial"),
+    ],
+)
+def test_interrupted_migration_rejects_ambiguous_state(tmp_path, change, message):
+    import sqlite3
+
+    path = _legacy_database(tmp_path)
+    _interrupt_legacy_upgrade(path, reopened=True)
+    conn = sqlite3.connect(path)
+    conn.execute(change)
+    conn.commit()
+    before = list(conn.iterdump())
+    with pytest.raises(RuntimeError, match=message):
+        Database(path)
+    assert list(conn.iterdump()) == before
+    conn.close()
+
+
+def test_v1_migration_rolls_back_on_failure(tmp_path):
+    import sqlite3
+
+    path = _legacy_database(tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE sweep_observations SET attempt_id='missing'")
+    conn.commit()
+    before = list(conn.iterdump())
+    with pytest.raises(RuntimeError, match="Foreign key violations"):
+        Database(path)
+    assert list(conn.iterdump()) == before
+    conn.close()
 
 
 def test_baseline_carry_over_option_b_snapshots_and_seed_sync(clients, db):
