@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, Field, FiniteFloat, ValidationError
+from pydantic import AwareDatetime, BaseModel, Field, FiniteFloat, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from wald.types import DEFAULT_DEV_TTL_DAYS, DEFAULT_LEASE_SECONDS, MAX_EVAL_SAMPLES, RunKind
@@ -54,6 +54,7 @@ class LeaseRequest(BaseModel):
     worker_id: str = Field(min_length=1)
     run_index: int | None = Field(default=None, ge=0)
     lease_seconds: int = Field(default=DEFAULT_LEASE_SECONDS, gt=0)
+    started_at: AwareDatetime | None = None
     provenance: dict = Field(default_factory=dict)
 
 

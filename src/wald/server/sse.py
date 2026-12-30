@@ -42,6 +42,6 @@ class SSEBroker:
             while True:
                 try:
                     event, data = await asyncio.wait_for(queue.get(), ping_interval)
-                except TimeoutError:
+                except asyncio.TimeoutError:
                     event, data = "ping", {}
                 yield f"event: {event}\ndata: {json.dumps(data)}\n\n"

@@ -9,7 +9,7 @@ import math
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import contextmanager, nullcontext
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from statistics import median
 from threading import Lock
@@ -259,18 +259,19 @@ def _id(prefix: str) -> str:
 
 
 def _iso(dt: datetime) -> str:
-    return dt.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return dt.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _time(seconds: float = 0) -> str:
-    return _iso(datetime.now(UTC) + timedelta(seconds=seconds))
+    return _iso(datetime.now(timezone.utc) + timedelta(seconds=seconds))
 
 
 def _parse_ts(value: str | None) -> float | None:
     if not value:
         return None
     try:
-        return datetime.fromisoformat(value).timestamp()
+        # Python 3.10 requires an explicit offset for UTC timestamps.
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
 
@@ -931,32 +932,34 @@ def _record_code_diff(
     return did
 
 
-def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
-    """Atomically migrate a v0.1 database (arms/trials/attempts) to v0.2 (methods/runs)."""
-    # PRAGMA foreign_keys MUST be toggled outside a transaction in SQLite.
-    conn.execute("PRAGMA foreign_keys=OFF")
-    try:
+def _stage_v2_tables(conn: sqlite3.Connection, tables: set[str]) -> None:
+    """Begin the migration transaction and stage the new tables through metric_chunks_v2."""
+    if "methods" in tables:
+        # Older builds committed each statement. A failed rename left metric_chunks_v2
+        # populated and a subsequent startup may have created an empty metric_chunks.
         conn.execute("BEGIN IMMEDIATE")
+        required = {
+            "projects", "experiments", "trials", "attempts", "dev_runs", "ingest_streams",
+            "runs", "experiment_methods", "experiment_method_seeds", "metric_chunks_v2",
+        }
+        sweep_cols = {row["name"] for row in conn.execute("PRAGMA table_info(sweep_observations)")}
+        chunk_cols = {row["name"] for row in conn.execute("PRAGMA table_info(metric_chunks_v2)")}
+        if (
+            not required <= tables
+            or not {"method_id", "run_id"} <= sweep_cols
+            or not {"run_kind", "run_id", "metric_key", "chunk_seq", "payload_zstd"} <= chunk_cols
+        ):
+            raise RuntimeError("Unrecognized partial v1->v2 migration. Database left unchanged.")
+        if "metric_chunks" in tables and conn.execute(
+            "SELECT 1 FROM metric_chunks LIMIT 1"
+        ).fetchone():
+            raise RuntimeError("Cannot safely merge metric_chunks and metric_chunks_v2 during migration.")
+    else:
         now = _time()
-
-        # Ensure legacy optional columns exist on experiments/dev_runs before reading.
-        dev_cols = {row["name"] for row in conn.execute("PRAGMA table_info(dev_runs)")}
-        if "last_activity_at" not in dev_cols:
-            conn.execute("ALTER TABLE dev_runs ADD COLUMN last_activity_at TEXT")
-        if "stale_lost" not in dev_cols:
-            conn.execute("ALTER TABLE dev_runs ADD COLUMN stale_lost INTEGER DEFAULT 0")
-        exp_cols = {row["name"] for row in conn.execute("PRAGMA table_info(experiments)")}
-        if "hypothesis" not in exp_cols:
-            conn.execute("ALTER TABLE experiments ADD COLUMN hypothesis TEXT")
-        if "hypothesis_status" not in exp_cols:
-            conn.execute(
-                "ALTER TABLE experiments ADD COLUMN hypothesis_status TEXT "
-                "CHECK(hypothesis_status IS NULL OR hypothesis_status IN ('validated','inconclusive','false'))"
-            )
-
-        # Create new v2 core tables.
+        # executescript commits any pending transaction, so BEGIN belongs inside the script.
         conn.executescript(
             """
+            BEGIN IMMEDIATE;
             CREATE TABLE methods (
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL REFERENCES projects,
@@ -1199,7 +1202,21 @@ def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
                       min_wall, max_wall, payload_zstd
                FROM metric_chunks"""
         )
-        conn.execute("DROP TABLE metric_chunks")
+
+
+def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
+    """Atomically migrate a v0.1 database (arms/trials/attempts) to v0.2 (methods/runs)."""
+    tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "arms" not in tables:
+        return
+
+    # PRAGMA foreign_keys MUST be toggled outside a transaction in SQLite.
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        _stage_v2_tables(conn, tables)
+        # SQLite validates triggers on ALTER TABLE. _SCHEMA restores this trigger after migration.
+        conn.execute("DROP TRIGGER IF EXISTS delete_dev_chunks")
+        conn.execute("DROP TABLE IF EXISTS metric_chunks")
         conn.execute("ALTER TABLE metric_chunks_v2 RENAME TO metric_chunks")
 
         conn.execute(
@@ -1221,16 +1238,18 @@ def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
                 UNIQUE(run_kind, run_id, metric_key, step)
             )"""
         )
-        conn.execute(
-            """INSERT INTO eval_samples_v2
-               (id, run_kind, run_id, metric_key, step, wall_time, n, mean, std,
-                is_binary, k, paired_items, scores_zstd, item_ids_zstd)
-               SELECT id, CASE WHEN run_kind='attempt' THEN 'run' ELSE run_kind END,
-                      run_id, metric_key, step, wall_time, n, mean, std,
-                      is_binary, k, paired_items, scores_zstd, item_ids_zstd
-               FROM eval_samples"""
-        )
-        conn.execute("DROP TABLE eval_samples")
+        # Early v0.1 databases did not yet store eval samples.
+        if "eval_samples" in tables:
+            conn.execute(
+                """INSERT INTO eval_samples_v2
+                   (id, run_kind, run_id, metric_key, step, wall_time, n, mean, std,
+                    is_binary, k, paired_items, scores_zstd, item_ids_zstd)
+                   SELECT id, CASE WHEN run_kind='attempt' THEN 'run' ELSE run_kind END,
+                          run_id, metric_key, step, wall_time, n, mean, std,
+                          is_binary, k, paired_items, scores_zstd, item_ids_zstd
+                   FROM eval_samples"""
+            )
+            conn.execute("DROP TABLE eval_samples")
         conn.execute("ALTER TABLE eval_samples_v2 RENAME TO eval_samples")
 
         conn.execute(
@@ -1241,15 +1260,15 @@ def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
         conn.execute("DROP TABLE attempts")
         conn.execute("DROP TABLE trials")
         conn.execute("DROP TABLE arms")
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise RuntimeError(f"Foreign key violations after v1->v2 migration: {violations[:5]}")
         conn.commit()
     except BaseException:
         conn.rollback()
         raise
     finally:
         conn.execute("PRAGMA foreign_keys=ON")
-    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
-    if violations:
-        raise RuntimeError(f"Foreign key violations after v1->v2 migration: {violations[:5]}")
 
 
 _DEV_STALE_MESSAGE = "Marked lost: no telemetry received before stale timeout"
@@ -1279,12 +1298,7 @@ class Database:
         conn = self._connect()
         conn.execute("PRAGMA journal_mode=WAL")
 
-        tables = {
-            row["name"]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        if "arms" in tables and "methods" not in tables:
-            _migrate_v1_to_v2(conn)
+        _migrate_v1_to_v2(conn)
 
         with conn:
             conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
@@ -2505,9 +2519,15 @@ class Database:
         run_index: int | None = None,
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
         provenance: dict | None = None,
+        started_at: datetime | None = None,
     ) -> dict:
         with self._write() as (conn, events):
             now = _time()
+            # Backfills change the run's execution time only, never the lease clock.
+            try:
+                started = _iso(started_at) if started_at is not None else now
+            except OverflowError as exc:
+                raise ValueError("started_at is outside the supported UTC range") from exc
             self._expire(conn, events, now)
             exp = _one(conn, _EXPERIMENT + " WHERE e.id=?", (experiment_id,))
             requested_status: str | None = None
@@ -2568,7 +2588,7 @@ class Database:
                            provenance_json=?, summary_json='{}', objective_value=NULL,
                            started_at=?, finished_at=NULL, updated_at=?
                        WHERE id=?""",
-                    (worker_id, expires, _json(norm_prov), now, now, run_id),
+                    (worker_id, expires, _json(norm_prov), started, now, run_id),
                 )
             else:
                 # Re-leasing a preempted run creates a new retry Run row
@@ -2591,7 +2611,7 @@ class Database:
                         expires,
                         _json(norm_prov),
                         now,
-                        now,
+                        started,
                         now,
                     ),
                 )
@@ -2827,7 +2847,7 @@ class Database:
             finished = now
             if terminal and terminal.get("wall_time") is not None:
                 finished = (
-                    datetime.fromtimestamp(terminal["wall_time"], UTC)
+                    datetime.fromtimestamp(terminal["wall_time"], timezone.utc)
                     .isoformat()
                     .replace("+00:00", "Z")
                 )
@@ -3258,7 +3278,7 @@ class Database:
         cluster_filter = cluster.strip().lower() if cluster and cluster.strip() else None
         self._refresh()
         with self.transaction() as conn:
-            now_dt = datetime.now(UTC)
+            now_dt = datetime.now(timezone.utc)
             now_ts = now_dt.timestamp()
             now_iso = _iso(now_dt)
             cutoff_iso = _iso(now_dt - timedelta(hours=recent_hours))
@@ -3409,7 +3429,7 @@ class Database:
                     )
 
                 wall_iso = (
-                    _iso(datetime.fromtimestamp(prog["last_metric_wall"], UTC))
+                    _iso(datetime.fromtimestamp(prog["last_metric_wall"], timezone.utc))
                     if prog["last_metric_wall"] is not None
                     else None
                 )
@@ -3728,7 +3748,7 @@ class Database:
                     )
                 )
                 wall_iso = (
-                    _iso(datetime.fromtimestamp(prog["last_metric_wall"], UTC))
+                    _iso(datetime.fromtimestamp(prog["last_metric_wall"], timezone.utc))
                     if prog["last_metric_wall"] is not None
                     else None
                 )
@@ -4625,9 +4645,9 @@ def _wall_origin(conn, kind: str, member: dict) -> float:
         "SELECT min(min_wall) FROM metric_chunks WHERE run_kind=? AND run_id=?",
         (kind, member["id"]),
     ).fetchone()[0]
-    if not member["started_at"]:
+    started = _parse_ts(member["started_at"])
+    if started is None:
         return earliest or 0.0
-    started = datetime.fromisoformat(member["started_at"]).timestamp()
     return started if earliest is None else min(started, earliest)
 
 

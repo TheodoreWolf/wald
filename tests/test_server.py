@@ -5,7 +5,7 @@ import io
 import json
 import secrets
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from unittest.mock import Mock
 
 import pytest
@@ -167,6 +167,30 @@ def test_atomic_leasing(db):
         replies = list(pool.map(lambda i: db.lease(eid, str(i)), range(16)))
     assert sorted(r["run_index"] for r in replies if r["leased"]) == [0, 1]
     assert len(db.active()["runs"]) == 2
+
+
+def test_historical_lease_start_and_retry(clients):
+    ingest, ui = clients
+    eid = post(ingest, "/agent/experiments", raw_yaml=SPEC)["experiment_id"]
+    request = dict(experiment_id=eid, worker_id="bridge", run_index=0)
+    for invalid in (True, "not a timestamp", "2025-01-01T12:00:00", 1e100, "0001-01-01T00:00:00+01:00"):
+        response = ingest.post(API + "/agent/lease", json=dict(request, started_at=invalid))
+        assert response.status_code == 422
+
+    first = post(ingest, "/agent/lease", **request, started_at=0)
+    post(ingest, "/agent/complete", run_id=first["run_id"], status="preempted")
+    retry = post(ingest, "/agent/lease", **request, started_at="2025-01-01T12:00:00.125+02:00")
+    assert retry["retry_number"] == 2
+    runs = {r["id"]: r for r in ui.get(f"{API}/experiments/{eid}").json()["runs"]}
+    assert runs[first["run_id"]]["started_at"] == "1970-01-01T00:00:00.000000Z"
+    run = runs[retry["run_id"]]
+    assert run["started_at"] == "2025-01-01T10:00:00.125000Z"
+    assert run["started_at"] < run["created_at"] <= run["updated_at"] < retry["lease_expires_at"]
+
+    live = post(ingest, "/agent/lease", experiment_id=eid, worker_id="live")
+    runs = ui.get(f"{API}/experiments/{eid}").json()["runs"]
+    current = next(r for r in runs if r["id"] == live["run_id"])
+    assert current["started_at"] == current["updated_at"]
 
 
 def test_retry_stale_lease_late_wal_and_agent_completion(clients, db):
@@ -526,7 +550,7 @@ def test_terminal_wal_recovers_unclaimed_run(db):
     assert db.experiment(eid)["best_metric"] == 4
     db.complete(rid, "completed")
     run_rec = db.experiment(eid)["runs"][0]
-    assert datetime.fromisoformat(run_rec["finished_at"]).timestamp() == 1002
+    assert datetime.fromisoformat(run_rec["finished_at"].replace("Z", "+00:00")).timestamp() == 1002
 
 
 @pytest.mark.parametrize("timeout", [False, True])
@@ -655,12 +679,8 @@ def test_wal_cursor_rolls_back_on_failure_and_serializes_retries(db):
 def test_wall_time_aligns_sequential_seeds(db, uneven):
     eid = db.create_experiment(SPEC)["experiment_id"]
     for i, start in enumerate((1000, 5000)):
-        run = db.lease(eid, "worker")["run_id"]
-        with db.transaction(write=True) as conn:
-            conn.execute(
-                "UPDATE runs SET started_at=? WHERE id=?",
-                (datetime.fromtimestamp(start, UTC).isoformat(), run),
-            )
+        started = datetime.fromtimestamp(start, timezone.utc)
+        run = db.lease(eid, "worker", started_at=started)["run_id"]
         steps = [0, 1, 2] if uneven and i else [0, 2]
         points = [dict(metric(j, loss=2 * i + j), wall_time=start + j) for j in steps]
         db.ingest_batch("run", run, points)
@@ -680,7 +700,7 @@ def test_wall_time_aligns_sequential_seeds(db, uneven):
 
 def test_dev_wall_time_uses_run_start_before_first_metric(db):
     run = db.start_dev_run()["dev_run_id"]
-    start = datetime.fromisoformat(db.dev_run(run)["started_at"]).timestamp()
+    start = datetime.fromisoformat(db.dev_run(run)["started_at"].replace("Z", "+00:00")).timestamp()
     db.ingest_batch("dev", run, [dict(metric(1, x=2), wall_time=start + 5)])
     assert db.metrics(dev_run_id=run, x_axis="wall_time")["series"]["x"][0]["x"] == [5]
 
@@ -1035,7 +1055,7 @@ def test_active_experiments_cluster_attribution_eta_and_recent_finished(clients,
     post(ui, "/clusters", name="cluster-a")
     post(ui, "/clusters", name="cluster-b")
 
-    now = datetime.now(UTC)
+    now = datetime.now(timezone.utc)
 
     def iso_ago(seconds: float) -> str:
         return (now - timedelta(seconds=seconds)).isoformat(timespec="microseconds").replace("+00:00", "Z")
@@ -1091,23 +1111,25 @@ seeds: [0, 1, 2]
         "/agent/lease",
         experiment_id=eid_b,
         worker_id="cluster-b-w0",
+        started_at=now.timestamp() - 700,
         provenance={"cluster": "cluster-b", "host": "gpu01"},
     )["run_id"]
+    post(
+        ingest,
+        "/ingest/batch",
+        run_kind="run",
+        run_id=b0,
+        events=[dict(type="status", status="completed", wall_time=now.timestamp() - 600)],
+    )
     post(ingest, "/agent/complete", run_id=b0, status="completed", objective_value=1.2)
-    with db.transaction(write=True) as conn:
-        conn.execute(
-            "UPDATE runs SET started_at=?, finished_at=? WHERE id=?",
-            (iso_ago(700), iso_ago(600), b0),
-        )
     b1 = post(
         ingest,
         "/agent/lease",
         experiment_id=eid_b,
         worker_id="cluster-b-w1",
+        started_at=iso_ago(40),
         provenance={"cluster": "cluster-b", "host": "gpu02"},
     )["run_id"]
-    with db.transaction(write=True) as conn:
-        conn.execute("UPDATE runs SET started_at=? WHERE id=?", (iso_ago(40), b1))
 
     # Experiment C: recently finished experiment on unregistered cluster "cluster-c"
     eid_c = post(ui, "/experiments", raw_yaml=SPEC.replace("[4, 8]", "[4]"))["experiment_id"]
@@ -1151,6 +1173,7 @@ seeds: [0, 1, 2]
 
     exp_b = by_exp[eid_b]
     runs_b = {r["id"]: r for r in exp_b["runs"]}
+    assert runs_b[b0]["duration_seconds"] == pytest.approx(100.0)
     assert runs_b[b1]["eta_source"] == "trial_avg"
     assert runs_b[b1]["eta_seconds"] == pytest.approx(60.0, abs=3.0)
     assert exp_b["eta_source"] == "trial_avg"
@@ -1421,7 +1444,7 @@ sweep:
         assert conn.execute("SELECT count(*) FROM eval_samples WHERE run_id=?", (dev_id,)).fetchone()[0] == 0
 
 
-def test_v1_to_v2_database_migration(tmp_path):
+def _legacy_database(tmp_path, *, with_eval_samples=True):
     import sqlite3
 
     from wald.server.chunks import encode_scores
@@ -1487,6 +1510,10 @@ def test_v1_to_v2_database_migration(tmp_path):
             k INTEGER, paired_items INTEGER NOT NULL DEFAULT 0, scores_zstd BLOB, item_ids_zstd BLOB,
             UNIQUE(run_kind, run_id, metric_key, step)
         );
+        CREATE TRIGGER delete_dev_chunks AFTER DELETE ON dev_runs BEGIN
+            DELETE FROM metric_chunks WHERE run_kind='dev' AND run_id=OLD.id;
+            DELETE FROM ingest_streams WHERE run_kind='dev' AND run_id=OLD.id;
+        END;
         """
     )
     now = "2026-12-28T12:00:00Z"
@@ -1521,13 +1548,51 @@ def test_v1_to_v2_database_migration(tmp_path):
         "INSERT INTO metric_chunks (run_kind,run_id,metric_key,chunk_seq,count,min_step,max_step,min_wall,max_wall,payload_zstd) VALUES ('attempt','att_0b','loss',0,1,0,0,1000,1000,?)",
         (encode_chunk([(0.0, 1000.0, 1.5)]),),
     )
+    if with_eval_samples:
+        conn.execute(
+            "INSERT INTO eval_samples (run_kind,run_id,metric_key,step,wall_time,n,mean,std,is_binary,k,paired_items,scores_zstd,item_ids_zstd) VALUES ('attempt','att_0b','loss',0,1000,2,1.5,0.5,0,NULL,0,?,NULL)",
+            (encode_scores([1.0, 2.0]),),
+        )
+    else:
+        # Early v0.1 releases predate eval samples.
+        conn.execute("DROP TABLE eval_samples")
+    conn.execute("INSERT INTO dev_runs (id, status) VALUES ('dev_1', 'completed')")
     conn.execute(
-        "INSERT INTO eval_samples (run_kind,run_id,metric_key,step,wall_time,n,mean,std,is_binary,k,paired_items,scores_zstd,item_ids_zstd) VALUES ('attempt','att_0b','loss',0,1000,2,1.5,0.5,0,NULL,0,?,NULL)",
-        (encode_scores([1.0, 2.0]),),
+        """INSERT INTO metric_chunks (run_kind,run_id,metric_key,chunk_seq,payload_zstd)
+           VALUES ('dev','dev_1','loss',0,?)""",
+        (encode_chunk([(0.0, 1000.0, 2.0)]),),
     )
     conn.execute("INSERT INTO ingest_streams VALUES ('attempt','att_0b','s1',42)")
     conn.commit()
     conn.close()
+    return path
+
+
+def _interrupt_legacy_upgrade(path, *, reopened):
+    """Reproduce the persisted state of the old auto-committing migration."""
+    import sqlite3
+
+    from wald.server.db import _SCHEMA, _stage_v2_tables
+
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    _stage_v2_tables(conn, {"arms"})
+    conn.execute("DROP TABLE metric_chunks")
+    conn.commit()
+    if reopened:
+        # Old startup skipped migration once methods existed and created empty metric_chunks.
+        conn.executescript(_SCHEMA)
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "with_eval_samples, state",
+    [(False, "legacy"), (True, "legacy"), (True, "interrupted"), (False, "reopened")],
+)
+def test_v1_to_v2_database_migration(tmp_path, with_eval_samples, state):
+    path = _legacy_database(tmp_path, with_eval_samples=with_eval_samples)
+    if state != "legacy":
+        _interrupt_legacy_upgrade(path, reopened=state == "reopened")
 
     migrated = Database(path)
     try:
@@ -1540,10 +1605,17 @@ def test_v1_to_v2_database_migration(tmp_path):
         assert exp["metric_keys"] == ["loss"]
 
         res = migrated.results("exp_1")
-        assert res["has_eval_samples"] is True
+        assert res["has_eval_samples"] is with_eval_samples
         assert res["rows"][0]["metrics"]["loss"]["mean"] == pytest.approx(1.5)
         assert len(res["rows"][0]["runs"]) == 2
         assert len(res["rows"][0]["runs"][0]["retries"]) == 1
+
+        assert migrated.dev_run("dev_1")["metric_keys"] == ["loss"]
+        migrated.delete_dev_run("dev_1")
+        with migrated.transaction() as conn:
+            assert [r[0] for r in conn.execute("SELECT run_id FROM metric_chunks")] == ["att_0b"]
+            stream = conn.execute("SELECT run_kind,ack_offset FROM ingest_streams").fetchone()
+            assert tuple(stream) == ("run", 42)
 
         # Pending seed 1 migrated cleanly and is leaseable!
         lease = migrated.lease("exp_1", "worker-new")
@@ -1553,6 +1625,45 @@ def test_v1_to_v2_database_migration(tmp_path):
         assert migrated.experiment("exp_1")["status"] == "completed"
     finally:
         migrated.close()
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (
+            "INSERT INTO metric_chunks SELECT * FROM metric_chunks_v2 WHERE run_kind='dev'",
+            "metric_chunks and metric_chunks_v2",
+        ),
+        ("ALTER TABLE sweep_observations RENAME COLUMN run_id TO attempt_id", "Unrecognized partial"),
+    ],
+)
+def test_interrupted_migration_rejects_ambiguous_state(tmp_path, change, message):
+    import sqlite3
+
+    path = _legacy_database(tmp_path)
+    _interrupt_legacy_upgrade(path, reopened=True)
+    conn = sqlite3.connect(path)
+    conn.execute(change)
+    conn.commit()
+    before = list(conn.iterdump())
+    with pytest.raises(RuntimeError, match=message):
+        Database(path)
+    assert list(conn.iterdump()) == before
+    conn.close()
+
+
+def test_v1_migration_rolls_back_on_failure(tmp_path):
+    import sqlite3
+
+    path = _legacy_database(tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE sweep_observations SET attempt_id='missing'")
+    conn.commit()
+    before = list(conn.iterdump())
+    with pytest.raises(RuntimeError, match="Foreign key violations"):
+        Database(path)
+    assert list(conn.iterdump()) == before
+    conn.close()
 
 
 def test_baseline_carry_over_option_b_snapshots_and_seed_sync(clients, db):

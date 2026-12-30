@@ -8,7 +8,7 @@ See the [HTTP/SSE specification](https://github.com/TheodoreWolf/wald/blob/main/
 
 ## Install
 
-Wald requires Python 3.11+ on a POSIX system. Choose an install target in an active virtual environment.
+Wald requires Python 3.10+ on a POSIX system. Choose an install target in an active virtual environment.
 
 ```bash
 # Client SDK and CLI (only PyYAML required)
@@ -168,7 +168,7 @@ wald sync                 # recursively scan WALD_DIR (default ~/.wald)
 wald sync /path/to/logs   # scan a copied directory
 ```
 
-Keep the `.wal.jsonl` files together with their `.meta.json` and `.cursor` sidecars. Sync registers offline runs, uploads pending events, and reports the numbers of files synced, skipped and failed. You can rerun it after an interruption. Each stream resumes from its last acknowledged byte offset.
+Keep the `.wal.jsonl` files together with their `.meta.json` and `.cursor` sidecars. Sync registers offline runs, uploads pending events, and reports the numbers of files synced, skipped and failed. For experiments, it preserves the start and finish times recorded by the runner so offline runs contribute to ETA estimates. You can rerun it after an interruption. Each stream resumes from its last acknowledged byte offset.
 
 ---
 

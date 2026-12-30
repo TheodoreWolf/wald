@@ -899,6 +899,7 @@ def test_sync_ignores_torn_trailing_line_and_completes_run(tmp_path, monkeypatch
         if url.endswith("/agent/experiments"):
             return {"experiment_id": "exp_srv"}
         if url.endswith("/agent/lease"):
+            assert body.get("started_at") is None
             return {"leased": True, "run_id": "run_srv"}
         if url.endswith("/ingest/batch"):
             return {"accepted": len(body["events"]), "skipped": 0, "run_id": body["run_id"]}
@@ -1029,6 +1030,8 @@ def test_offline_experiment_sync_retries_complete(listener, tmp_path, experiment
         child, parent = listener.batches[i * 2 : i * 2 + 2]
         assert child["run_id"] == parent["run_id"] == completions[i]["run_id"]
         assert ".child." in child["stream_id"] and ".sys." in parent["stream_id"]
+        start = next(e for e in parent["events"] if e.get("status") == "running")
+        assert lease["started_at"] == start["wall_time"]
         assert completions[i]["objective_value"] == results[lease["run_index"]].objective_value
 
 
